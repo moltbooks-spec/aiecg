@@ -82,6 +82,14 @@ export function CaseDetail({ caseId }: { caseId: string }) {
     try {
       const res = await fetch(`/api/cases/${caseId}/analyze`, { method: 'POST' })
       const json = await res.json()
+      if (res.status === 409) {
+        toast({
+          title: 'تحليل آخر قيد التنفيذ',
+          description: 'انتظر انتهاء التحليل الجاري لهذه الحالة أو حالة أخرى، ثم أعد المحاولة',
+          variant: 'destructive',
+        })
+        return
+      }
       if (!res.ok) throw new Error(json.error)
       setData((prev) => ({ ...(prev ?? json.case), ...json.case } as EcgCaseDTO))
       if (json.case?.status === 'failed') {

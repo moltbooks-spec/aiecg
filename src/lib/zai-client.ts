@@ -64,11 +64,13 @@ interface ZaiCreds {
   token?: string
 }
 
-let cachedZai: ZaiCreds | null = null
+/** Cached verdict: real creds, or an explicit "unusable" marker so a
+ *  placeholder key found once is never re-added to the chain later. */
+let cachedZai: { unusable: true; creds: null } | { unusable: false; creds: ZaiCreds } | null = null
 
 /** z.ai credentials from config file or ZAI_* env (null when unusable). */
 function zaiCreds(): ZaiCreds | null {
-  if (cachedZai) return cachedZai
+  if (cachedZai) return cachedZai.unusable ? null : cachedZai.creds
   const candidates = [
     path.join(process.cwd(), '.z-ai-config'),
     path.join(os.homedir(), '.z-ai-config'),
@@ -79,33 +81,45 @@ function zaiCreds(): ZaiCreds | null {
       if (!existsSync(p)) continue
       const cfg = JSON.parse(readFileSync(p, 'utf-8'))
       if (cfg.baseUrl && cfg.apiKey) {
-        cachedZai = {
-          baseUrl: cfg.baseUrl,
-          apiKey: cfg.apiKey,
-          chatId: cfg.chatId,
-          userId: cfg.userId,
-          token: cfg.token,
-        }
         // the sandbox config carries a placeholder apiKey ("Z.ai"); auth on
         // that host is via the X-Token JWT and 401s from outside z.ai
-        if (isPlaceholderKey(cachedZai.apiKey)) return null
-        return cachedZai
+        if (isPlaceholderKey(cfg.apiKey)) {
+          cachedZai = { unusable: true, creds: null }
+          return null
+        }
+        cachedZai = {
+          unusable: false,
+          creds: {
+            baseUrl: cfg.baseUrl,
+            apiKey: cfg.apiKey,
+            chatId: cfg.chatId,
+            userId: cfg.userId,
+            token: cfg.token,
+          },
+        }
+        return cachedZai.creds
       }
     } catch {
       // try next candidate
     }
   }
   if (process.env.ZAI_API_KEY) {
-    cachedZai = {
-      baseUrl: process.env.ZAI_BASE_URL || 'https://internal-api.z.ai/v1',
-      apiKey: process.env.ZAI_API_KEY,
-      chatId: process.env.ZAI_CHAT_ID,
-      userId: process.env.ZAI_USER_ID,
-      token: process.env.ZAI_TOKEN,
-    }
     // placeholder keys ("Z.ai", "z.ai") never authenticate — skip them
-    if (isPlaceholderKey(cachedZai.apiKey)) return null
-    return cachedZai
+    if (isPlaceholderKey(process.env.ZAI_API_KEY)) {
+      cachedZai = { unusable: true, creds: null }
+      return null
+    }
+    cachedZai = {
+      unusable: false,
+      creds: {
+        baseUrl: process.env.ZAI_BASE_URL || 'https://internal-api.z.ai/v1',
+        apiKey: process.env.ZAI_API_KEY,
+        chatId: process.env.ZAI_CHAT_ID,
+        userId: process.env.ZAI_USER_ID,
+        token: process.env.ZAI_TOKEN,
+      },
+    }
+    return cachedZai.creds
   }
   return null
 }
@@ -164,7 +178,28 @@ function providerChain(): Provider[] {
 // ---------------------------------------------------------------- call
 
 /**
- * Send a vision chat completion across the provider chain.
+ * Transient provider errors worth retrying after a short wait:
+ *  - 402 with "in-flight" wording: the free-tier key already has another
+ *    request running; OpenRouter itself says "retry after in-flight
+ *    requests settle".
+ *  - 429 / 503: provider rate limits and momentary upstream outages.
+ */
+function isTransient(status: number, body: string): boolean {
+  if (status === 429 || status === 503) return true
+  if (status === 402 && /in-flight|in flight/i.test(body)) return true
+  return false
+}
+
+const RETRY_DELAYS_MS = [8_000, 20_000, 45_000] // ~73s of waiting max
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * Send a vision chat completion across the provider chain. Transient errors
+ * (concurrent-request 402, rate limits, provider hiccups) are retried with
+ * backoff on the SAME model before moving down the chain, because the
+ * primary model is by far the best ECG reader and the failure usually
+ * clears within seconds.
  * @throws Error listing every provider failure when all of them fail.
  */
 export async function zaiCreateVision(body: {
@@ -196,32 +231,53 @@ export async function zaiCreateVision(body: {
       requestBody.max_tokens = 8192
     }
 
-    let response: Response
-    try {
-      response = await fetch(p.url, {
-        method: 'POST',
-        headers: p.headers,
-        body: JSON.stringify(requestBody),
-      })
-    } catch (e) {
-      errors.push(`${p.name}: connection failed (${(e as Error).message})`)
-      continue
-    }
+    // ---- try this provider, retrying transient errors with backoff ----
+    let lastError = ''
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+      if (attempt > 0) await sleep(RETRY_DELAYS_MS[attempt - 1])
 
-    if (!response.ok) {
+      let response: Response
+      try {
+        response = await fetch(p.url, {
+          method: 'POST',
+          headers: p.headers,
+          body: JSON.stringify(requestBody),
+        })
+      } catch (e) {
+        lastError = `${p.name}: connection failed (${(e as Error).message})`
+        errors.push(lastError)
+        break // network-level failure: next provider immediately
+      }
+
+      if (response.ok) {
+        const json = (await response.json()) as VisionResponse
+        const content = json.choices?.[0]?.message?.content
+        if (content) return json
+        lastError = `${p.name}: empty response`
+        errors.push(lastError)
+        break
+      }
+
       const t = await response.text().catch(() => '')
-      errors.push(`${p.name}: HTTP ${response.status} ${t.slice(0, 160)}`)
-      continue // try the next model/provider
+      lastError = `${p.name}: HTTP ${response.status} ${t.slice(0, 160)}`
+      if (isTransient(response.status, t) && attempt < RETRY_DELAYS_MS.length) {
+        continue // transient: wait and retry this same provider
+      }
+      errors.push(lastError)
+      break // permanent for this provider: move down the chain
     }
-
-    const json = (await response.json()) as VisionResponse
-    const content = json.choices?.[0]?.message?.content
-    if (!content) {
-      errors.push(`${p.name}: empty response`)
-      continue
-    }
-    return json
+    if (errors.indexOf(lastError) === -1) errors.push(lastError)
   }
 
-  throw new Error(`all AI providers failed — ${errors.join(' | ')}`)
+  // Human-friendly message; the technical log goes to the server console.
+  const isBusy = errors.some((e) => /in-flight|429|503/i.test(e))
+  console.error('[vision] all providers failed:', errors.join(' | '))
+  if (isBusy) {
+    throw new Error(
+      'AI_BUSY: خوادم الذكاء الاصطناعي مشغولة حالياً بطلبات أخرى — انتظر دقيقة ثم أعد المحاولة'
+    )
+  }
+  throw new Error(
+    'AI_FAILED: تعذر إصدار التقرير من مزود الذكاء الاصطناعي — حاول مرة أخرى بعد قليل، وإن استمر الخطأ جرّب صورة أوضح'
+  )
 }

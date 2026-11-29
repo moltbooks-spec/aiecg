@@ -60,6 +60,19 @@ export async function POST(req: NextRequest) {
 
   const caseNumber = await generateCaseNumber()
 
+  // Guard: one analysis per user at a time. The free-tier AI key allows a
+  // single in-flight request; starting a second reading while one runs makes
+  // BOTH fail with 402 "in-flight" errors.
+  const running = await db.ecgCase.count({
+    where: { userId: user.id, status: 'analyzing' },
+  })
+  if (running > 0) {
+    return NextResponse.json(
+      { error: 'There is another analysis already running — wait for it to finish first' },
+      { status: 409 }
+    )
+  }
+
   const created = await db.ecgCase.create({
     data: {
       caseNumber,

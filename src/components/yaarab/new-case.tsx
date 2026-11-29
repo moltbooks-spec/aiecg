@@ -173,7 +173,15 @@ export function NewCase({
       const data = await res.json()
       setProgress(100)
       if (!res.ok) {
-        toast({ title: 'Could not create the case', description: data.error || 'An unexpected error occurred', variant: 'destructive' })
+        if (res.status === 409) {
+          toast({
+            title: 'تحليل آخر قيد التنفيذ',
+            description: 'انتظر انتهاء التحليل الجاري، ثم أنشئ الحالة الجديدة',
+            variant: 'destructive',
+          })
+        } else {
+          toast({ title: 'Could not create the case', description: data.error || 'An unexpected error occurred', variant: 'destructive' })
+        }
         setSubmitting(false)
         setProgress(0)
         return

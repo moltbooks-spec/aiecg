@@ -18,6 +18,26 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
   })
   if (!c) return NextResponse.json({ error: 'Case not found' }, { status: 404 })
 
+  // Guard: one analysis per user at a time. The free-tier AI key allows a
+  // single in-flight request; a second concurrent analysis makes BOTH fail
+  // with 402 "in-flight" errors. Reject with 409 so the client can tell the
+  // user their other reading is still running.
+  if (c.status === 'analyzing') {
+    return NextResponse.json(
+      { error: 'There is another analysis already running — wait for it to finish first' },
+      { status: 409 }
+    )
+  }
+  const running = await db.ecgCase.count({
+    where: { userId: user.id, status: 'analyzing' },
+  })
+  if (running > 0) {
+    return NextResponse.json(
+      { error: 'There is another analysis already running — wait for it to finish first' },
+      { status: 409 }
+    )
+  }
+
   await db.ecgCase.update({
     where: { id },
     data: { status: 'analyzing', error: null },
