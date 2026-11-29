@@ -2,9 +2,14 @@
  * Vision-model client for the ECG reader — one call, multiple providers.
  *
  * Providers, tried in order until one answers:
- *   1. OpenRouter (OpenAI-compatible, OPENROUTER_API_KEY env) — primary.
- *      Model chain: nemotron-3.5-super-vl (best ECG reading in tests) →
- *      ling-3.2-flash → gemma-4-31b → gemma-4-26b (rate-limit fallbacks).
+ *   1. NVIDIA direct (NVIDIA_API_KEY_1 / NVIDIA_API_KEY_2 env) — primary.
+ *      nemotron-3.5-bolt-e4b: won the head-to-head on a ground-truth
+ *      synthetic ECG (100/100/100 grading, perfectly stable HR across
+ *      rounds) and runs 2-3x faster than super-vl. Two keys are listed so
+ *      two analyses can run concurrently (the API routes enforce one
+ *      analysis per user).
+ *   2. OpenRouter (OPENROUTER_API_KEY env) — fallback chain:
+ *      nemotron-3.5-super-vl → ling-3.2-flash → gemma-4-31b → gemma-4-26b.
  *      Every request carries an explicit max_tokens: without it OpenRouter
  *      pre-checks the request's maximum possible cost against the key's
  *      credits and rejects keys with low credits via HTTP 402 even when the
@@ -129,9 +134,31 @@ function isPlaceholderKey(key: string): boolean {
   return /^(z\.ai)$/i.test(key.trim())
 }
 
-/** Build the provider chain for this request (OpenRouter first on serverless). */
+/** NVIDIA direct model — best ECG reader in head-to-head tests on a
+ *  ground-truth synthetic (100/100/100, perfectly stable HR) and ~2-3x
+ *  faster than super-vl via OpenRouter. Supports image input. */
+const NVIDIA_MODEL = 'nvidia/nemotron-3.5-bolt-e4b'
+const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
+
+/** Build the provider chain for this request (NVIDIA direct first, OpenRouter as fallback). */
 function providerChain(): Provider[] {
   const chain: Provider[] = []
+
+  // NVIDIA direct, one entry per key: two keys = two concurrent analyses
+  // (matches the per-user concurrency guard in the API routes)
+  for (const [i, key] of [process.env.NVIDIA_API_KEY_1, process.env.NVIDIA_API_KEY_2]
+    .filter(Boolean)
+    .entries()) {
+    chain.push({
+      name: `nvidia:bolt-e4b#${i + 1}`,
+      model: NVIDIA_MODEL,
+      url: NVIDIA_URL,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+    })
+  }
 
   const orKey = process.env.OPENROUTER_API_KEY
   if (orKey) {
@@ -220,10 +247,15 @@ export async function zaiCreateVision(body: {
       model: body.model || p.model,
       messages: body.messages,
     }
-    // thinking is a z.ai extension; OpenRouter providers ignore extras but
-    // some reject unknown fields, so only send it to z.ai.
     if (p.name.startsWith('zai:')) {
+      // thinking is a z.ai extension; other providers reject unknown fields
       requestBody.thinking = body.thinking ?? { type: 'disabled' }
+    } else if (p.name.startsWith('nvidia:')) {
+      // NVIDIA direct: explicit sampling params (their recommended defaults)
+      requestBody.max_tokens = 8192
+      requestBody.temperature = 0.2
+      requestBody.top_p = 0.95
+      requestBody.stream = false
     } else {
       // cap output tokens: OpenRouter pre-computes the request's maximum
       // possible cost from an uncapped completion and rejects low-credit
