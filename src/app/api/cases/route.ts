@@ -58,8 +58,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: (e as Error).message }, { status: 400 })
   }
 
-  const caseNumber = await generateCaseNumber()
-
   // Guard: one analysis per user at a time. The free-tier AI key allows a
   // single in-flight request; starting a second reading while one runs makes
   // BOTH fail with 402 "in-flight" errors.
@@ -73,22 +71,37 @@ export async function POST(req: NextRequest) {
     )
   }
 
-  const created = await db.ecgCase.create({
-    data: {
-      caseNumber,
-      userId: user.id,
-      patientName: p.patientName,
-      patientAge: p.patientAge,
-      patientGender: p.patientGender,
-      patientId: p.patientId && p.patientId !== '' ? p.patientId : null,
-      bloodPressure: p.bloodPressure && p.bloodPressure !== '' ? p.bloodPressure : null,
-      clinicalNotes: p.clinicalNotes && p.clinicalNotes !== '' ? p.clinicalNotes : null,
-      imageBase64: image.base64,
-      imageMimeType: image.mime,
-      status: 'analyzing',
-    },
-    include: { user: { select: { doctorName: true, hospitalName: true } }, feedbacks: { where: { userId: user.id } } },
-  })
+  // Two users creating cases in the same millisecond can compute the same
+  // sequential caseNumber (count-based) and the loser hits the unique
+  // constraint with an opaque 500. Catch P2002 and retry with the
+  // timestamp-based fallback from generateCaseNumber(), which cannot collide.
+  let created
+  for (let attempt = 0; ; attempt++) {
+    const caseNumber = await generateCaseNumber()
+    try {
+      created = await db.ecgCase.create({
+        data: {
+          caseNumber,
+          userId: user.id,
+          patientName: p.patientName,
+          patientAge: p.patientAge,
+          patientGender: p.patientGender,
+          patientId: p.patientId && p.patientId !== '' ? p.patientId : null,
+          bloodPressure: p.bloodPressure && p.bloodPressure !== '' ? p.bloodPressure : null,
+          clinicalNotes: p.clinicalNotes && p.clinicalNotes !== '' ? p.clinicalNotes : null,
+          imageBase64: image.base64,
+          imageMimeType: image.mime,
+          status: 'analyzing',
+        },
+        include: { user: { select: { doctorName: true, hospitalName: true } }, feedbacks: { where: { userId: user.id } } },
+      })
+      break
+    } catch (e) {
+      const code = (e as { code?: string }).code
+      if (code === 'P2002' && attempt < 3) continue // caseNumber race: retry
+      throw e
+    }
+  }
 
   // ---- Run analysis immediately ----
   try {

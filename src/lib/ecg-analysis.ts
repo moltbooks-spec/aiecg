@@ -420,7 +420,9 @@ export async function analyzeEcgImage(input: AnalyzeInput): Promise<EcgAnalysisR
   })
 
   const response = await zaiCreateVision({
-    model: 'glm-4.5v',
+    // no explicit model: each provider in the chain supplies its own best
+    // ECG model (a hardcoded one used to override the provider's model and
+    // 404 on NVIDIA direct, which does not host glm-4.5v)
     messages: [
       {
         role: 'user',

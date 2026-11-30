@@ -2,12 +2,14 @@
  * Vision-model client for the ECG reader — one call, multiple providers.
  *
  * Providers, tried in order until one answers:
- *   1. NVIDIA direct (NVIDIA_API_KEY_1 / NVIDIA_API_KEY_2 env) — primary.
+ *   1. NVIDIA direct (every NVIDIA_API_KEY_<n> env var) — primary.
  *      nemotron-3.5-bolt-e4b: won the head-to-head on a ground-truth
  *      synthetic ECG (100/100/100 grading, perfectly stable HR across
- *      rounds) and runs 2-3x faster than super-vl. Two keys are listed so
- *      two analyses can run concurrently (the API routes enforce one
- *      analysis per user).
+ *      rounds) and runs 2-3x faster than super-vl. Each configured key
+ *      adds one concurrent-analysis slot (the API routes enforce one
+ *      analysis per user). Busy keys are skipped immediately — with a
+ *      spare key free RIGHT NOW, waiting 8-45s on the busy one would
+ *      multiply latency for nothing.
  *   2. OpenRouter (OPENROUTER_API_KEY env) — fallback chain:
  *      nemotron-3.5-super-vl → ling-3.2-flash → gemma-4-31b → gemma-4-26b.
  *      Every request carries an explicit max_tokens: without it OpenRouter
@@ -144,11 +146,16 @@ const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
 function providerChain(): Provider[] {
   const chain: Provider[] = []
 
-  // NVIDIA direct, one entry per key: two keys = two concurrent analyses
-  // (matches the per-user concurrency guard in the API routes)
-  for (const [i, key] of [process.env.NVIDIA_API_KEY_1, process.env.NVIDIA_API_KEY_2]
-    .filter(Boolean)
-    .entries()) {
+  // NVIDIA direct, one entry per key: every NVIDIA_API_KEY_* env var adds
+  // one more concurrent analysis slot (matches the per-user concurrency
+  // guard in the API routes). Keys are picked up dynamically so adding a
+  // key on Vercel needs no code change.
+  const nvKeys = Object.keys(process.env)
+    .filter(k => /^NVIDIA_API_KEY_\d+$/.test(k))
+    .sort()
+    .map(k => process.env[k])
+    .filter(Boolean) as string[]
+  for (const [i, key] of nvKeys.entries()) {
     chain.push({
       name: `nvidia:bolt-e4b#${i + 1}`,
       model: NVIDIA_MODEL,
@@ -217,6 +224,11 @@ function isTransient(status: number, body: string): boolean {
   return false
 }
 
+/** True if a recorded error line describes a transient (retry-worthy) failure. */
+function isTransientError(line: string): boolean {
+  return /HTTP (429|503)\b/.test(line) || (/HTTP 402\b/.test(line) && /in-flight|in flight/i.test(line))
+}
+
 const RETRY_DELAYS_MS = [8_000, 20_000, 45_000] // ~73s of waiting max
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -242,31 +254,42 @@ export async function zaiCreateVision(body: {
   }
 
   const errors: string[] = []
-  for (const p of chain) {
-    const requestBody: Record<string, unknown> = {
-      model: body.model || p.model,
-      messages: body.messages,
-    }
-    if (p.name.startsWith('zai:')) {
-      // thinking is a z.ai extension; other providers reject unknown fields
-      requestBody.thinking = body.thinking ?? { type: 'disabled' }
-    } else if (p.name.startsWith('nvidia:')) {
-      // NVIDIA direct: explicit sampling params (their recommended defaults)
-      requestBody.max_tokens = 8192
-      requestBody.temperature = 0.2
-      requestBody.top_p = 0.95
-      requestBody.stream = false
-    } else {
-      // cap output tokens: OpenRouter pre-computes the request's maximum
-      // possible cost from an uncapped completion and rejects low-credit
-      // keys with 402 before running the request at all
-      requestBody.max_tokens = 8192
-    }
+  // Two passes over the chain:
+  //  pass 1 — try every NVIDIA key once, skipping busy ones immediately
+  //           (with 4+ keys another key is free RIGHT NOW; waiting 8-45s on
+  //           a busy key while a free one exists would multiply latency);
+  //  pass 2 — one backoff round for transient errors (rate limits, hiccups)
+  //           on the still-promising providers, then fall through to the
+  //           OpenRouter fallback chain which retries with its own backoff.
+  const passes: Array<{ backoff: boolean }> = [{ backoff: false }, { backoff: true }]
+  let lastError = ''
+  for (const pass of passes) {
+    for (const p of chain) {
+      const requestBody: Record<string, unknown> = {
+        model: body.model || p.model,
+        messages: body.messages,
+      }
+      if (p.name.startsWith('zai:')) {
+        // thinking is a z.ai extension; other providers reject unknown fields
+        requestBody.thinking = body.thinking ?? { type: 'disabled' }
+      } else if (p.name.startsWith('nvidia:')) {
+        // NVIDIA direct: explicit sampling params (their recommended defaults)
+        requestBody.max_tokens = 8192
+        requestBody.temperature = 0.2
+        requestBody.top_p = 0.95
+        requestBody.stream = false
+      } else {
+        // cap output tokens: OpenRouter pre-computes the request's maximum
+        // possible cost from an uncapped completion and rejects low-credit
+        // keys with 402 before running the request at all
+        requestBody.max_tokens = 8192
+      }
 
-    // ---- try this provider, retrying transient errors with backoff ----
-    let lastError = ''
-    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
-      if (attempt > 0) await sleep(RETRY_DELAYS_MS[attempt - 1])
+      // in the backoff pass, skip providers whose failure was permanent
+      if (pass.backoff) {
+        const prev = errors.find(e => e.startsWith(`${p.name}:`))
+        if (prev && !isTransientError(prev)) continue
+      }
 
       let response: Response
       try {
@@ -278,27 +301,31 @@ export async function zaiCreateVision(body: {
       } catch (e) {
         lastError = `${p.name}: connection failed (${(e as Error).message})`
         errors.push(lastError)
-        break // network-level failure: next provider immediately
+        continue // network-level failure: next provider immediately
       }
 
       if (response.ok) {
         const json = (await response.json()) as VisionResponse
         const content = json.choices?.[0]?.message?.content
-        if (content) return json
+        if (content) {
+          // permanent observability line: which provider actually answered
+          console.log(`[vision] answered by ${p.name} in ${p.model}`)
+          return json
+        }
         lastError = `${p.name}: empty response`
         errors.push(lastError)
-        break
+        continue
       }
 
       const t = await response.text().catch(() => '')
       lastError = `${p.name}: HTTP ${response.status} ${t.slice(0, 160)}`
-      if (isTransient(response.status, t) && attempt < RETRY_DELAYS_MS.length) {
-        continue // transient: wait and retry this same provider
-      }
       errors.push(lastError)
-      break // permanent for this provider: move down the chain
+      // transient failure in the backoff pass: brief wait before the next
+      // candidate (the OpenRouter tail of the chain still backs us up)
+      if (pass.backoff && isTransient(response.status, t)) {
+        await sleep(RETRY_DELAYS_MS[0])
+      }
     }
-    if (errors.indexOf(lastError) === -1) errors.push(lastError)
   }
 
   // Human-friendly message; the technical log goes to the server console.
