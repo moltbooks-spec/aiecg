@@ -141,25 +141,26 @@ function isPlaceholderKey(key: string): boolean {
 
 /** NVIDIA direct models for the ECG reading chain.
  *
- * PRIMARY — bolt-e4b with the measurement-first prompt + preprocessed
- * (upscaled/contrast-stretched) images: 18-25s per read, well inside the
- * 300s serverless window. With the rewritten prompt it correctly calls the
- * previously-misread emergencies (monomorphic VT "175 Emergency", sine-wave
- * hyperkalemia/VT, TdP) and keeps clean tracings Normal (no false alarms on
- * a verified-normal photo). Remaining known gap: borderline LBBB may read
- * as "Borderline" — acceptable for a fast first layer; the reasoning layer
- * behind it is the accuracy backstop.
+ * PRIMARY — glm-5.3-flash: in head-to-head testing on real case photos
+ * (Dec 2026) it was the only model that read every image correctly AND
+ * consistently: VT read as "wide-complex tachycardia ~175 Emergency" on
+ * every attempt, inferior/anterior STEMI caught with leads named, while
+ * bolt-e4b intermittently claimed it "cannot see an image" yet still
+ * returned a full hallucinated "Normal sinus 78" reading from the text
+ * alone (production incident 2026-12-01: 8 consecutive chest-pain cases
+ * collapsed to Normal-78/SinusTach-100 templates, one a circled anterior
+ * STEMI). bolt is therefore removed from the reading chain. glm answers
+ * in 60-160s with stream + reasoning_effort 'low' (first token ~2s).
  *
- * FALLBACK — mistral-large-4-1t (reasoning): strongest reader on real
- * photos (VT, LBBB/LVH-strain all correct) but 250-640s per read under
- * current load — frequently beyond the serverless window, so it serves
- * only when bolt is unavailable, and streams (SSE) to survive long
- * reasoning phases. reasoning_effort MUST stay 'low'. */
-const NVIDIA_PRIMARY_MODEL = 'nvidia/nemotron-3.5-bolt-e4b'
+ * FALLBACK — mistral-large-4-1t (reasoning): correct on real photos
+ * (VT read correctly on first try) but 150-250s per read under current
+ * load, so it serves only when glm is unavailable, and streams (SSE) to
+ * survive long reasoning phases. reasoning_effort MUST stay 'low'. */
+const NVIDIA_PRIMARY_MODEL = 'z-ai/glm-5.3-flash'
 const NVIDIA_FALLBACK_MODEL = 'mistralai/mistral-large-4-1t-a52b'
 const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
 
-/** Build the provider chain for this request (bolt fast primary, mistral
+/** Build the provider chain for this request (glm fast primary, mistral
  * accuracy fallback, OpenRouter last resort). */
 function providerChain(): Provider[] {
   const chain: Provider[] = []
@@ -173,20 +174,21 @@ function providerChain(): Provider[] {
     .sort()
     .map(k => process.env[k])
     .filter(Boolean) as string[]
-  // primary: bolt-e4b on every key (fast + accurate with the new stack)
+  // primary: glm-5.3-flash on every key — the only model that both sees
+  // every real photo and stays consistent across repeats (see header note)
   for (const [i, key] of nvKeys.entries()) {
     chain.push({
-      name: `nvidia:bolt-e4b#${i + 1}`,
+      name: `nvidia:glm-5.3-flash#${i + 1}`,
       model: NVIDIA_PRIMARY_MODEL,
       url: NVIDIA_URL,
-      timeoutMs: 120_000,
+      timeoutMs: 270_000,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${key}`,
       },
     })
   }
-  // accuracy fallback: mistral-large (reasoning) — slow, only when bolt
+  // accuracy fallback: mistral-large (reasoning) — slow, only when glm
   // fails or times out; streams to keep long reasoning phases alive
   const MISTRAL_TIMEOUT_MS = 270_000
   for (const [i, key] of nvKeys.entries()) {
@@ -264,6 +266,32 @@ function isTransient(status: number, body: string): boolean {
 /** True if a recorded error line describes a transient (retry-worthy) failure. */
 function isTransientError(line: string): boolean {
   return /HTTP (429|503)\b/.test(line) || (/HTTP 402\b/.test(line) && /in-flight|in flight/i.test(line))
+}
+
+/**
+ * Vision-failure tripwire. On 2026-12-01 the primary model intermittently
+ * processed only the text part of the request (image silently dropped
+ * server-side) and still produced a complete, confident reading from the
+ * clinical notes alone — 8 consecutive chest-pain cases read as "Normal
+ * sinus 78", including a circled anterior STEMI. A model that actually
+ * sees the image never writes these phrases; one that didn't often
+ * admits it. Such answers are failures, not readings: reject and fall
+ * through to the next provider/key.
+ */
+const NO_IMAGE_PATTERNS: RegExp[] = [
+  /cannot (?:see|view|determine|analyze)[^.]{0,60}(?:image|photograph|visual)/i,
+  /(?:no|without) (?:image|photograph|visual)[^.]{0,40}(?:was )?(?:provided|attached|included)/i,
+  /text-based (?:AI|model|assistant)/i,
+  /(?:unable|cannot) to (?:see|view|access) (?:the )?(?:attached )?(?:image|photograph)/i,
+  /image (?:appears to be )?(?:missing|not (?:provided|attached|visible|loaded))/i,
+  /as a text (?:model|AI)/i,
+]
+
+function claimsNoImage(content: string): boolean {
+  // scan only the head of the answer: blind answers declare themselves in
+  // the first sentences; a real reading that later quotes "no image was
+  // provided by the user" as a data-quality note must not be rejected
+  return NO_IMAGE_PATTERNS.some((re) => re.test(content.slice(0, 400)))
 }
 
 const RETRY_DELAYS_MS = [8_000, 20_000, 45_000] // ~73s of waiting max
@@ -357,22 +385,18 @@ export async function zaiCreateVision(body: {
       if (p.name.startsWith('zai:')) {
         // thinking is a z.ai extension; other providers reject unknown fields
         requestBody.thinking = body.thinking ?? { type: 'disabled' }
-      } else if (p.name.startsWith('nvidia:mistral')) {
-        // reasoning model: 'low' effort completes in 2-4 min; 'high' exceeds
-        // 5 minutes on this prompt (timed out 6/6 in the benchmark).
-        // STREAMING: reasoning models emit nothing for minutes before the
-        // first byte; load balancers (and Bun's 300s idle socket cut) drop
-        // idle non-streaming connections. SSE chunks keep the socket alive.
+      } else if (p.name.startsWith('nvidia:')) {
+        // NVIDIA direct reasoning-capable models (glm-5.3-flash primary,
+        // mistral-large fallback): 'low' reasoning effort completes in
+        // 60-250s; 'high' exceeds 5 minutes on this prompt.
+        // STREAMING: these models can emit nothing for a long stretch
+        // before the first byte; load balancers (and Bun's 300s idle
+        // socket cut) drop idle non-streaming connections. SSE chunks
+        // keep the socket alive.
         requestBody.max_tokens = 16384
         requestBody.temperature = 0.2
         requestBody.reasoning_effort = 'low'
         requestBody.stream = true
-      } else if (p.name.startsWith('nvidia:')) {
-        // NVIDIA direct: explicit sampling params (their recommended defaults)
-        requestBody.max_tokens = 8192
-        requestBody.temperature = 0.2
-        requestBody.top_p = 0.95
-        requestBody.stream = false
       } else {
         // cap output tokens: OpenRouter pre-computes the request's maximum
         // possible cost from an uncapped completion and rejects low-credit
@@ -417,22 +441,28 @@ export async function zaiCreateVision(body: {
         // reassemble the content into the non-streaming response shape
         if (requestBody.stream === true) {
           const content = await consumeSseStream(response, p)
-          if (content) {
+          if (content && !claimsNoImage(content)) {
             console.log(`[vision] answered by ${p.name} in ${p.model}`)
             return { choices: [{ message: { content } }], model: p.model }
           }
-          lastError = `${p.name}: empty stream`
+          lastError = content
+            ? `${p.name}: model claims it cannot see the image (blind answer)`
+            : `${p.name}: empty stream`
+          if (content) console.warn(`[vision] ${lastError}: ${content.slice(0, 120)}`)
           errors.push(lastError)
           continue
         }
         const json = (await response.json()) as VisionResponse
         const content = json.choices?.[0]?.message?.content
-        if (content) {
+        if (content && !claimsNoImage(content)) {
           // permanent observability line: which provider actually answered
           console.log(`[vision] answered by ${p.name} in ${p.model}`)
           return json
         }
-        lastError = `${p.name}: empty response`
+        lastError = content
+          ? `${p.name}: model claims it cannot see the image (blind answer)`
+          : `${p.name}: empty response`
+        if (content) console.warn(`[vision] ${lastError}: ${content.slice(0, 120)}`)
         errors.push(lastError)
         continue
       }
