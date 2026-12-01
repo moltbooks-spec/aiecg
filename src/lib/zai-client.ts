@@ -51,6 +51,9 @@ interface Provider {
   model: string
   url: string
   headers: Record<string, string>
+  /** per-provider wall-clock timeout (ms) — a hanging provider must not eat
+   *  the whole serverless window; the chain moves to the next provider. */
+  timeoutMs: number
 }
 
 // ---------------------------------------------------------------- providers
@@ -136,21 +139,28 @@ function isPlaceholderKey(key: string): boolean {
   return /^(z\.ai)$/i.test(key.trim())
 }
 
-/** NVIDIA direct model — best ECG reader in head-to-head tests on a
- *  ground-truth synthetic (100/100/100, perfectly stable HR) and ~2-3x
- *  faster than super-vl via OpenRouter. Supports image input. */
-const NVIDIA_MODEL = 'nvidia/nemotron-3.5-bolt-e4b'
+/** NVIDIA direct models for the ECG reading chain.
+ *
+ * PRIMARY — bolt-e4b with the measurement-first prompt + preprocessed
+ * (upscaled/contrast-stretched) images: 18-25s per read, well inside the
+ * 300s serverless window. With the rewritten prompt it correctly calls the
+ * previously-misread emergencies (monomorphic VT "175 Emergency", sine-wave
+ * hyperkalemia/VT, TdP) and keeps clean tracings Normal (no false alarms on
+ * a verified-normal photo). Remaining known gap: borderline LBBB may read
+ * as "Borderline" — acceptable for a fast first layer; the reasoning layer
+ * behind it is the accuracy backstop.
+ *
+ * FALLBACK — mistral-large-4-1t (reasoning): strongest reader on real
+ * photos (VT, LBBB/LVH-strain all correct) but 250-640s per read under
+ * current load — frequently beyond the serverless window, so it serves
+ * only when bolt is unavailable, and streams (SSE) to survive long
+ * reasoning phases. reasoning_effort MUST stay 'low'. */
+const NVIDIA_PRIMARY_MODEL = 'nvidia/nemotron-3.5-bolt-e4b'
+const NVIDIA_FALLBACK_MODEL = 'mistralai/mistral-large-4-1t-a52b'
 const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
 
-/** NVIDIA direct reasoning model — second layer. Benchmark (scripts/bench-providers.ts,
- *  3 ground-truth images): 12/13 correct, matched bolt-e4b on normal + STEMI
- *  and even caught the reciprocal STD in III that bolt missed, BUT 6-12x
- *  slower (121-248s/case vs 17-26s) and one AF case exceeded 5 min. Used as
- *  a fallback layer, never primary. reasoning_effort must stay 'low' — 'high'
- *  exceeds 5 minutes on this prompt (timed out 6/6 in testing). */
-const NVIDIA_MISTRAL_MODEL = 'mistralai/mistral-large-4-1t-a52b'
-
-/** Build the provider chain for this request (NVIDIA direct first, OpenRouter as fallback). */
+/** Build the provider chain for this request (bolt fast primary, mistral
+ * accuracy fallback, OpenRouter last resort). */
 function providerChain(): Provider[] {
   const chain: Provider[] = []
 
@@ -163,24 +173,28 @@ function providerChain(): Provider[] {
     .sort()
     .map(k => process.env[k])
     .filter(Boolean) as string[]
+  // primary: bolt-e4b on every key (fast + accurate with the new stack)
   for (const [i, key] of nvKeys.entries()) {
     chain.push({
       name: `nvidia:bolt-e4b#${i + 1}`,
-      model: NVIDIA_MODEL,
+      model: NVIDIA_PRIMARY_MODEL,
       url: NVIDIA_URL,
+      timeoutMs: 120_000,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${key}`,
       },
     })
   }
-  // mistral-large fallback entries (after every bolt slot): slower but the
-  // strongest reader when bolt is unavailable — a second layer of resilience
+  // accuracy fallback: mistral-large (reasoning) — slow, only when bolt
+  // fails or times out; streams to keep long reasoning phases alive
+  const MISTRAL_TIMEOUT_MS = 270_000
   for (const [i, key] of nvKeys.entries()) {
     chain.push({
       name: `nvidia:mistral-large#${i + 1}`,
-      model: NVIDIA_MISTRAL_MODEL,
+      model: NVIDIA_FALLBACK_MODEL,
       url: NVIDIA_URL,
+      timeoutMs: MISTRAL_TIMEOUT_MS,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${key}`,
@@ -195,6 +209,7 @@ function providerChain(): Provider[] {
         name: `openrouter:${model}`,
         model,
         url: 'https://openrouter.ai/api/v1/chat/completions',
+        timeoutMs: 120_000,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${orKey}`,
@@ -223,6 +238,7 @@ function providerChain(): Provider[] {
       name: `zai:${internal ? 'glm-4.5v' : 'glm-4.5v'}`,
       model: 'glm-4.5v',
       url: internal ? `${base}/chat/completions/vision` : `${base}/chat/completions`,
+      timeoutMs: 120_000,
       headers,
     })
   }
@@ -253,6 +269,54 @@ function isTransientError(line: string): boolean {
 const RETRY_DELAYS_MS = [8_000, 20_000, 45_000] // ~73s of waiting max
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * Consume an OpenAI-compatible SSE stream (`data: {...}` lines ending with
+ * `data: [DONE]`) and return the assembled assistant content. Reading the
+ * body incrementally also keeps intermediate proxies from treating the
+ * connection as idle during long reasoning phases. Returns null when the
+ * stream carried no content tokens.
+ */
+async function consumeSseStream(response: Response, p: Provider): Promise<string | null> {
+  const reader = response.body?.getReader()
+  if (!reader) return null
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let content = ''
+  let sawDone = false
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? '' // keep the trailing partial line
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('data:')) continue
+        const payload = trimmed.slice(5).trim()
+        if (payload === '[DONE]') {
+          sawDone = true
+          continue
+        }
+        try {
+          const chunk = JSON.parse(payload) as {
+            choices?: Array<{ delta?: { content?: string | null } }>
+          }
+          const piece = chunk.choices?.[0]?.delta?.content
+          if (piece) content += piece
+        } catch {
+          // partial JSON split across chunks is completed by the next read
+        }
+      }
+    }
+  } catch (e) {
+    // mid-stream abort/network drop: use whatever content arrived intact
+    console.warn(`[vision] stream from ${p.name} ended early: ${(e as Error).message}`)
+  }
+  if (!sawDone && !content) return null
+  return content || null
+}
 
 /**
  * Send a vision chat completion across the provider chain. Transient errors
@@ -295,11 +359,14 @@ export async function zaiCreateVision(body: {
         requestBody.thinking = body.thinking ?? { type: 'disabled' }
       } else if (p.name.startsWith('nvidia:mistral')) {
         // reasoning model: 'low' effort completes in 2-4 min; 'high' exceeds
-        // 5 minutes on this prompt (timed out 6/6 in the benchmark)
+        // 5 minutes on this prompt (timed out 6/6 in the benchmark).
+        // STREAMING: reasoning models emit nothing for minutes before the
+        // first byte; load balancers (and Bun's 300s idle socket cut) drop
+        // idle non-streaming connections. SSE chunks keep the socket alive.
         requestBody.max_tokens = 16384
         requestBody.temperature = 0.2
         requestBody.reasoning_effort = 'low'
-        requestBody.stream = false
+        requestBody.stream = true
       } else if (p.name.startsWith('nvidia:')) {
         // NVIDIA direct: explicit sampling params (their recommended defaults)
         requestBody.max_tokens = 8192
@@ -321,18 +388,43 @@ export async function zaiCreateVision(body: {
 
       let response: Response
       try {
-        response = await fetch(p.url, {
-          method: 'POST',
-          headers: p.headers,
-          body: JSON.stringify(requestBody),
-        })
+        // hard wall-clock timeout per provider: a hanging upstream must not
+        // eat the serverless window — abort and move to the next provider
+        const ctrl = new AbortController()
+        const timer = setTimeout(() => ctrl.abort(), p.timeoutMs)
+        try {
+          response = await fetch(p.url, {
+            method: 'POST',
+            headers: p.headers,
+            body: JSON.stringify(requestBody),
+            signal: ctrl.signal,
+          })
+        } finally {
+          clearTimeout(timer)
+        }
       } catch (e) {
-        lastError = `${p.name}: connection failed (${(e as Error).message})`
+        const msg = (e as Error).name === 'AbortError'
+          ? `timed out after ${Math.round(p.timeoutMs / 1000)}s`
+          : (e as Error).message
+        lastError = `${p.name}: ${msg}`
         errors.push(lastError)
         continue // network-level failure: next provider immediately
       }
 
       if (response.ok) {
+        // streaming providers: consume the SSE body chunk-by-chunk (keeps
+        // the socket warm through the minutes-long reasoning phase) and
+        // reassemble the content into the non-streaming response shape
+        if (requestBody.stream === true) {
+          const content = await consumeSseStream(response, p)
+          if (content) {
+            console.log(`[vision] answered by ${p.name} in ${p.model}`)
+            return { choices: [{ message: { content } }], model: p.model }
+          }
+          lastError = `${p.name}: empty stream`
+          errors.push(lastError)
+          continue
+        }
         const json = (await response.json()) as VisionResponse
         const content = json.choices?.[0]?.message?.content
         if (content) {

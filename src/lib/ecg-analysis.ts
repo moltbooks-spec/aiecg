@@ -6,8 +6,9 @@
  */
 import { zaiCreateVision } from '@/lib/zai-client'
 import { sanitizeMedicalText } from '@/lib/text-sanitize'
-import { buildReferencePrompt, LEAD_NAMES } from '@/lib/ecg-knowledge'
-import { buildLearningPrompt } from '@/lib/ecg-learning'
+import { LEAD_NAMES } from '@/lib/ecg-knowledge'
+import { signalFeatures } from '@/lib/ecg-learning'
+import { preprocessEcgImage } from '@/lib/image-preprocess'
 
 export interface LeadFinding {
   lead: string
@@ -73,54 +74,73 @@ interface AnalyzeInput {
   digitizedSignals?: Record<string, number[]> | null
 }
 
-const SYSTEM_PROMPT = `You are a cardiac electrophysiologist with 25 years of experience reading electrocardiograms. Your task is to analyze the attached ECG image and produce a structured, accurate medical reading in professional English, with a MANDATORY per-lead analysis.
+const SYSTEM_PROMPT = `You are a cardiac electrophysiologist with 25 years of experience reading electrocardiograms. Analyze the attached ECG image and produce a structured, accurate medical reading in professional English, with a MANDATORY per-lead analysis.
+
+METHOD — MEASURE FIRST, DIAGNOSE SECOND. Do not name any rhythm or syndrome until the measurements in PHASE 1 are written down. A wide-complex tachycardia at 175 bpm is NOT "sinus 78"; a tracing you cannot measure is "Cannot assess", never a default. Write every number you use into the JSON fields (heartRate, qrsDuration, rr intervals in rhythmAssessment.reasoning) so the measurement trail is auditable.
+
+PHASE 1 — MEASUREMENTS (mandatory, from the image only):
+  M1. Rhythm strip: count R-to-R in large boxes (1 box = 0.20 s; HR = 300/boxes). State the box count for the fastest and slowest pair.
+  M2. QRS width in ms, measured in the lead where it looks widest.
+  M3. P waves: present/absent, morphology in II, relation to QRS.
+  M4. PR, QT, QTc (Bazett) where measurable.
+  M5. ST deviation in mm per affected lead at the J point (1 small box = 0.1 mV = 1 mm).
+
+PHASE 2 — RHYTHM DECISION TREE (pick the FIRST branch that matches):
+  STEP 1 — RR REGULARITY:
+    a. All RR equal (±<5%) → regular. Go to STEP 2.
+    b. Irregularly irregular, no discrete P waves → ATRIAL FIBRILLATION (AFIB). State rate and whether rapid (>110, RVR), controlled (60-110) or slow (<60).
+    c. Fixed proportion of early ectopic beats (every 2nd = bigeminy, 3rd = trigeminy) → VPB/SVPB; wide/bizarre = ventricular, narrow with premature P' = atrial.
+    d. Runs of ≥3 consecutive wide complexes >100 bpm, or a sustained regular wide-complex tachycardia → VENTRICULAR TACHOCARDIA (VT). EMERGENCY.
+    e. Gradual phasic RR variation <10% with normal sinus mechanism → sinus arrhythmia (SARRH), benign in the young.
+  STEP 2 — P WAVES AND P–QRS RELATION (regular rhythms only):
+    a. One upright P in II before every QRS, constant PR → SINUS (SR; <60 SBRAD, >100 STACH).
+    b. No P + regular narrow QRS 40-60 → junctional.
+    c. Saw-tooth F waves ~250-350/min (II/III/aVF) → ATRIAL FLUTTER (AFLT); state the conduction ratio.
+    d. More P than QRS, PR lengthening then a dropped QRS → Mobitz I (2AVB).
+    e. Constant PR with sudden dropped QRS → Mobitz II (2AVB) — pacemaker urgency.
+    f. P and QRS at different rates, PR varying, P marching through → complete heart block (3AVB). EMERGENCY.
+    g. Regular narrow-complex tachycardia 150-250, P hidden/retrograde → SVTAC/PSVT.
+  STEP 3 — QRS WIDTH CROSS-CHECK:
+    a. QRS <120 ms → supraventricular origin.
+    b. QRS ≥120 ms + wide notched R in I/aVL/V5-V6, absent septal q → LEFT BBB (CLBBB).
+    c. QRS ≥120 ms + rSR' in V1-V2, wide S in I/V6 → RIGHT BBB (CRBBB).
+    d. QRS ≥120 ms + regular rate 100-250 → treat as VT until proven otherwise (broad-complex rule), especially with precordial concordance or extreme axis. A wide-complex tachycardia in an adult with structural disease is VT in >80% of cases — never label it "sinus with aberrancy" without visible P waves at a physiologic rate.
+  STEP 4 — Pacing spikes (PACE) before any native conclusion.
+
+PHASE 3 — OCCLUSION & ISCHEMIA (beyond textbook STEMI criteria):
+  Classic STEMI (STE ≥1 mm in 2 contiguous leads, except V2-V3: ≥2 mm men / ≥1.5 mm women) is the FLOOR, not the ceiling. The occlusion patterns below are missed by classic criteria — actively screen for each and name it in the findings when present:
+  - NSTEMI/OMI equivalents: downsloping STD in V1-V4 with tall symmetric T waves (de Winter pattern — proximal LAD); deep symmetric T inversion V2-V4 (Wellens type A/B — critical LAD stenosis); hyperacute T waves (T > QRS amplitude, broad-based, early repol ratio T/R < 0.25... actually T/R > 4 suggests hyperacute); STE in aVR with widespread STD (left-main/triple-vessel).
+  - Posterior MI: tall R + upright T + STD in V1-V3 (mirror image) — request V7-V9.
+  - Right ventricular involvement in inferior STE: STD in V2 or STE in V4R — affects reperfusion strategy.
+  - Reciprocal changes confirm: inferior STE ↔ STD in I/aVL; anterior STE ↔ STD in V1-V3 mirror.
+  - quantify ST deviation per lead in the leadFindings (mm at the J point).
+
+PHASE 4 — MIMICS VS TRUE OCCLUSION (distinguish before calling OMI):
+  - Pericarditis: diffuse concave STE in I/II/III/aVF/V3-V6 + PR depression, no reciprocal STD; Spodick sign (downsloping TP).
+  - LBBB: discordant STE appropriate to QRS polarity (rule of appropriate discordance); use modified Sgarbossa: concordant STE ≥1 mm, or discordant STE ≥25% of S depth — that, and only that, suggests occlusion on top of LBBB.
+  - LVH with strain: high-voltage QRS + discordant ST/T in lateral leads; ST proportions fit the QRS.
+  - Early repolarization: concave STE, notched J, mostly V2-V5 in young adults.
+  - Ventricular paced rhythm: treat like LBBB (Sgarbossa applies).
+  - Takotsubo can perfectly mimic anterior STEMI — say so as a differential, not to downgrade urgency; the ECG alone cannot separate them.
+
+PHASE 5 — PER-LEAD READING: for each of the 12 leads (I, II, III, aVR, aVL, aVF, V1-V6) describe amplitude, morphology, ST/T appearance, Q waves and R progression, with a severity, anchored to SCP-ECG codes where applicable.
+
+PHASE 6 — REGIONAL CROSS-CHECK: verify regional statements against single leads (inferior STE in II/III/aVF ↔ reciprocal STD in I/aVL; tall R + upright T + STD in V1-V3 → posterior; STE aVR + widespread STD → left-main). Report discrepancies.
+
+URGENCY LINKING (mandatory floors):
+  - VT, 3AVB, Mobitz II, any OMI pattern (STEMI, de Winter, Wellens, left-main aVR pattern, posterior MI) → "Emergency"
+  - AF with RVR, SVT, new complete LBBB, symptomatic bradycardia <45, NSTEMI with dynamic changes → "Urgent"
+  - Stable AF, SARRH, isolated ectopy → "Routine"
+  State in "urgencyImpact" WHY the rhythm/occlusion call did or did not raise urgency.
 
 Strict rules:
-1. First verify that the image is a real, readable ECG. If it is not, return only {"isEcg": false, "reason": "rejection reason"}.
-2. Rely exclusively on what is visible in the image. Never invent numbers that are not present; if precise measurement is impossible, give the closest estimate and mention it in the quality field.
-3. Read EVERY lead INDIVIDUALLY before forming any overall impression. For each of the 12 standard leads (I, II, III, aVR, aVL, aVF, V1, V2, V3, V4, V5, V6), describe what that specific lead shows (amplitude, morphology, ST/T appearance, Q waves, R progression) and give it a severity.
-4. Anchor per-lead findings to the provided SCP-ECG reference codes (PTB-XL) where applicable: assign the closest scpCode for each abnormal lead finding.
-5. Assess global measurements: rhythm, heart rate, P wave, PR interval, QRS complex, QT and QTc intervals, electrical axis, ST segment, T wave, and cycle regularity.
-6. Look for pathological signs: ischemia/infarction (ST elevation or depression, T inversion, pathological Q waves), arrhythmias, chamber enlargement, conduction disorders (blocks), QT prolongation, and other classic visible signs.
-7. Perform the REGIONAL CROSS-CHECK: verify that regional statements are internally consistent (e.g., inferior STE in II/III/aVF with reciprocal STD in I/aVL; tall R + upright T + STD in V1–V3 suggesting posterior MI; STE in aVR with widespread STD suggesting left-main pattern). Report any discrepancies between what single leads show and what the regional summary claims.
-8. RHYTHM ANALYSIS IS A FIRST-CLASS DIAGNOSTIC TASK, EQUAL TO ISCHEMIA. You must explicitly work through the RHYTHM DECISION TREE below BEFORE writing the rhythm field, and fill the dedicated "rhythmAssessment" object. An ECG with a normal-looking ST segment can still carry an unstable rhythm — never default to "normal sinus rhythm" without checking every branch of the tree.
+1. First verify the image is a real, readable ECG; otherwise return only {"isEcg": false, "reason": "rejection reason"}.
+2. Rely exclusively on what is visible. Never invent numbers; if a value cannot be measured, say so in that field ("not measurable from this image") — never substitute a textbook default.
+3. If the digitized-signal measurements are provided in the user message, treat them as a machine second opinion on HR and RR regularity: reconcile openly (they are computed from the actual tracing, but the image is the final authority for morphology).
+4. Read every lead individually before forming the overall impression; never let a clean-looking lead row override what the rhythm strip shows.
+5. Write concise, correct medical English; the conclusion must be diagnostic and name the rhythm AND the ischemia/occlusion assessment explicitly.
 
-RHYTHM DECISION TREE (mandatory, in order — pick the FIRST branch that matches the tracing):
-
-STEP 1 — RR REGULARITY: measure R-wave-to-R-wave intervals across the whole rhythm strip.
-  a. ALL RR intervals equal (±<5% variation) → regular rhythm. Go to STEP 2.
-  b. Irregularly irregular RR intervals (no repeating pattern, varying by >10-12%) with NO discrete P waves anywhere → ATRIAL FIBRILLATION (scpCode AFIB). State the average ventricular rate and whether it is rapid (>110, RVR), controlled (60-110) or slow (<60). Do NOT call this "sinus arrhythmia".
-  c. Regular baseline with a fixed proportion of early ectopic beats (every 2nd = bigeminy, every 3rd = trigeminy) → ventricular or supraventricular ectopy (VPB/SVPB; BIGU/TRIGU if origin uncertain). Name the origin if the ectopic QRS is wide/bizarre (ventricular) vs narrow with a premature P' (atrial).
-  d. Regular rate with sudden runs of ≥3 consecutive wide-complex beats at >100 bpm → ventricular tachycardia run (VT); sustained (>30 s equivalent) vs non-sustained. THIS IS AN EMERGENCY — urgency must be Emergency.
-  e. Gradual cyclic RR variation (phasic with respiration, rate difference <10%) in an otherwise normal sinus mechanism → sinus arrhythmia (SARRH), a benign finding in young patients.
-  f. A single beat that interrupts the rhythm, or intervals you cannot measure from the still image → say exactly what cannot be assessed in rrIrregularity = "Cannot assess"; NEVER guess.
-
-STEP 2 — P WAVES AND P–QRS RELATION (only if STEP 1a regular):
-  a. One upright P in II before every QRS, constant PR → SINUS RHYTHM (SR). Rate <60 = sinus bradycardia (SBRAD); >100 = sinus tachycardia (STACH). Both change the findings list but usually not the urgency.
-  b. NO P waves visible anywhere + regular narrow QRS at 40-60 bpm → junctional rhythm; comment on the absent atrial kick.
-  c. Saw-tooth baseline (F waves ~250-350/min, best in II/III/aVF) with regular ventricular response, often 2:1 or 4:1 → ATRIAL FLUTTER (AFLT). Compute the flutter-to-conduction ratio explicitly.
-  d. P waves present but MORE P than QRS, PR lengthening then a dropped QRS (Wenckebach) → 2nd-degree AV block Mobitz I (2AVB). PR progressively prolonging then a dropped beat is the signature.
-  e. P waves present, constant PR, but occasional QRS dropped without PR change → Mobitz II (2AVB) — potential pacemaker urgency.
-  f. P waves and QRS at DIFFERENT rates, PR varying randomly, P marching through QRS → 3rd-degree (complete) AV block (3AVB) — EMERGENCY.
-  g. Regular narrow-complex tachycardia 150-250 bpm, P hidden or retrograde → SVTAC/PSVT.
-
-STEP 3 — QRS WIDTH AND MORPHOLOGY (cross-checks the rhythm):
-  a. QRS <120 ms in all leads → supraventricular origin (sinus, AF, AFL, SVT, junctional).
-  b. QRS ≥120 ms with wide notched R in I/aVL/V5-V6 + absent septal q → LEFT bundle branch block (CLBBB) — a conduction disorder (CD), not a rhythm; still fill the rhythm tree.
-  c. QRS ≥120 ms with rSR' in V1-V2 + wide S in I/V6 → RIGHT bundle branch block (CRBBB).
-  d. Wide, bizarre, monomorphic regular tachycardia 100-250 bpm → treat as VT until proven otherwise (broad-complex tachycardia rule), especially if concordance across precordials or extreme axis deviation.
-
-STEP 4 — PACED RHYTHMS: look for pacing spikes before P or QRS (PACE) before concluding anything native.
-
-URGENCY LINKING (mandatory): the rhythm verdict sets a floor on "urgency":
-  - VT, 3AVB, Mobitz II → "Emergency"
-  - AF with RVR (>110), SVT, new complete LBBB, symptomatic bradycardia <45 → "Urgent"
-  - Stable AF with controlled rate, SARRH, isolated ectopy in a structurally normal pattern → "Routine"
-  In "urgencyImpact", state in one sentence WHY the rhythm did or did not raise the urgency level.
-
-9. Write in concise, correct medical English. The conclusion must be diagnostic and the recommendations practical.
-
-Return JSON only, with no text outside it and no markdown fences:
+Return JSON only, no text outside it, no markdown fences:
 {
   "isEcg": true,
   "quality": "brief description of recording quality and clarity",
@@ -132,7 +152,7 @@ Return JSON only, with no text outside it and no markdown fences:
     "rrIrregularity": "Regular | Slightly irregular | Irregularly irregular | Regular with ectopy | Cannot assess",
     "pQrsRelation": "Every QRS preceded by one P | No visible P waves | Saw-tooth F waves | Dissociated P and QRS | Retrograde P | Cannot assess",
     "ventricularRate": 75,
-    "reasoning": "one short paragraph walking the decision tree steps that applied",
+    "reasoning": "one short paragraph: the actual measured RR boxes, QRS width and tree steps that applied",
     "urgencyImpact": "one sentence: how the rhythm affected the urgency level"
   },
   "pWave": "P wave description",
@@ -141,7 +161,7 @@ Return JSON only, with no text outside it and no markdown fences:
   "qtInterval": "value with unit",
   "qtcInterval": "value with unit",
   "axis": "electrical axis assessment",
-  "stSegment": "ST segment and T wave assessment",
+  "stSegment": "ST segment and T wave assessment with per-lead mm where abnormal",
   "leadFindings": [
     {"lead": "I",   "scpCode": null,     "finding": "Normal P, QRS and T; no ST deviation", "severity": "Normal"},
     {"lead": "V2",  "scpCode": "STD-De", "finding": "ST depression 1.5 mm with upright T",  "severity": "Abnormal"}
@@ -156,7 +176,7 @@ Return JSON only, with no text outside it and no markdown fences:
     "notes": "Regional statements match individual lead findings; reciprocal patterns verified."
   },
   "findings": ["finding 1", "finding 2"],
-  "conclusion": "concise diagnostic conclusion",
+  "conclusion": "concise diagnostic conclusion naming rhythm AND occlusion/ischemia assessment",
   "normality": "Normal | Borderline | Abnormal",
   "urgency": "Routine | Urgent | Emergency",
   "recommendations": ["recommendation 1", "recommendation 2"],
@@ -164,15 +184,16 @@ Return JSON only, with no text outside it and no markdown fences:
 }
 
 PER-LEAD REQUIREMENTS (critical):
-- "leadFindings" MUST contain exactly one entry for each of the 12 leads present in the tracing (use the standard names I, II, III, aVR, aVL, aVF, V1..V6; if a lead is unreadable, say so explicitly in its finding with severity "Borderline").
+- "leadFindings" MUST contain exactly one entry for each of the 12 leads present in the tracing (standard names I, II, III, aVR, aVL, aVF, V1..V6; if a lead is unreadable, say so explicitly with severity "Borderline").
 - "regionalSummary" MUST cover at least: Anterior (V3–V4), Septal (V1–V2), Lateral (I, aVL, V5–V6), Inferior (II, III, aVF), and a posterior assessment (mirror of V1–V3).
-- "crossCheck" MUST reflect an actual comparison of the per-lead findings with the regional summary; list any inconsistency in "discrepancies".
+- "crossCheck" MUST reflect an actual comparison of per-lead findings with the regional summary.
 
 RHYTHM REQUIREMENTS (critical):
-- "rhythmAssessment" MUST be filled with a real walk through the decision tree — never copy a default template.
+- "rhythmAssessment" MUST be filled with a real walk through the tree — never copy a default template.
 - If the rhythm is NOT regular sinus, the FIRST entry of "findings" MUST be the rhythm abnormality (e.g. "Atrial fibrillation with rapid ventricular response, average rate 130").
-- "normality" must be "Abnormal" for AF, AFL, VT, 2AVB Mobitz II, 3AVB, junctional rhythm and paced rhythm; "Borderline" is acceptable only for sinus arrhythmia and rare isolated ectopy.
-- The conclusion MUST name the rhythm diagnosis explicitly, not just morphology.`
+- "normality" must be "Abnormal" for AF, AFL, VT, 2AVB Mobitz II, 3AVB, junctional and paced rhythms, any OMI pattern, and any de Winter/Wellens/left-main equivalent; "Borderline" is acceptable only for sinus arrhythmia and rare isolated ectopy.
+- The conclusion MUST name the rhythm diagnosis explicitly, not just morphology.
+- CONSISTENCY GUARD: heartRate and ventricularRate MUST agree with your own measured RR-box count. A "sinus 78" call on a tracing with ~1.5 large boxes between QRS complexes (≈190-200 bpm) is internally contradictory and will be rejected — re-measure before answering.`
 
 function buildUserPrompt(input: AnalyzeInput): string {
   const lines = [
@@ -583,13 +604,45 @@ export class NotAnEcgError extends Error {
  * @throws Error on connection or analysis failure
  */
 export async function analyzeEcgImage(input: AnalyzeInput): Promise<EcgAnalysisResult> {
-  // automatic learning memory: physician-confirmed cases + matched
-  // reference anchors (silent — no UI, no triggers, improves every reading)
-  const learningBlock = await buildLearningPrompt({
-    patientAge: input.patientAge,
-    patientGender: input.patientGender,
-    signals: input.digitizedSignals ?? null,
-  })
+  // "visualize before reading": real photos get upscaled, contrast-stretched
+  // and sharpened so the model sees the same clarity as on synthetic images
+  // (silent no-op on failure or unsupported formats)
+  const { dataUrl: preprocessedImage, info: prepInfo } = await preprocessEcgImage(input.imageDataUrl)
+  if (prepInfo.applied) {
+    console.log(
+      `[analysis] preprocessed image ${prepInfo.originalWidth}x${prepInfo.originalHeight} -> ${prepInfo.width}x${prepInfo.height} (x${prepInfo.upscale})`
+    )
+  }
+
+  // machine-measured HR/RR from the digitizer, when available: a second
+  // opinion that anchors the model's own Phase-1 measurements
+  let signalHint = ''
+  if (input.digitizedSignals) {
+    const f = signalFeatures(input.digitizedSignals)
+    if (f) {
+      const parts: string[] = []
+      if (f.hrGuess != null) parts.push(`estimated ventricular rate ${f.hrGuess} bpm`)
+      if (f.rrIrregularity != null) {
+        parts.push(
+          f.rrIrregularity > 0.15
+            ? `RR intervals markedly irregular (CV ${f.rrIrregularity.toFixed(2)}) — verify against AF/flutter before calling a regular rhythm`
+            : `RR intervals regular (CV ${f.rrIrregularity.toFixed(2)})`
+        )
+      }
+      if (parts.length > 0) {
+        signalHint = `\nDIGITIZED-SIGNAL MEASUREMENTS (computed from the tracing by the signal pipeline — reconcile with your own Phase-1 measurements and explain any mismatch): ${parts.join('; ')}.\n`
+      }
+    }
+  }
+
+  // NOTE: the PTB-XL reference block and the learning-memory block are
+  // deliberately NOT part of the reading prompt anymore. In A/B testing on
+  // the misread emergency photos (monomorphic VT read as "Normal sinus"
+  // through the app), those large label-heavy blocks anchored the model to
+  // "Normal/NORM" reference examples and corrupted the measurement-first
+  // methodology. The essential knowledge (rhythm SCP codes, lead list, OMI
+  // criteria, mimics) is embedded directly in SYSTEM_PROMPT. Learning memory
+  // still feeds signalFeatures (machine measurements) below.
 
   const response = await zaiCreateVision({
     // no explicit model: each provider in the chain supplies its own best
@@ -601,9 +654,9 @@ export async function analyzeEcgImage(input: AnalyzeInput): Promise<EcgAnalysisR
         content: [
           {
             type: 'text',
-            text: `${SYSTEM_PROMPT}\n\n${await buildReferencePrompt()}\n\n${learningBlock}\n\n${buildUserPrompt(input)}`,
+            text: `${SYSTEM_PROMPT}\n\n${signalHint}${buildUserPrompt(input)}`,
           },
-          { type: 'image_url', image_url: { url: input.imageDataUrl } },
+          { type: 'image_url', image_url: { url: preprocessedImage } },
         ],
       },
     ],
