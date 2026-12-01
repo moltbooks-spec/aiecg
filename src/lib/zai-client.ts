@@ -142,6 +142,14 @@ function isPlaceholderKey(key: string): boolean {
 const NVIDIA_MODEL = 'nvidia/nemotron-3.5-bolt-e4b'
 const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
 
+/** NVIDIA direct reasoning model — second layer. Benchmark (scripts/bench-providers.ts,
+ *  3 ground-truth images): 12/13 correct, matched bolt-e4b on normal + STEMI
+ *  and even caught the reciprocal STD in III that bolt missed, BUT 6-12x
+ *  slower (121-248s/case vs 17-26s) and one AF case exceeded 5 min. Used as
+ *  a fallback layer, never primary. reasoning_effort must stay 'low' — 'high'
+ *  exceeds 5 minutes on this prompt (timed out 6/6 in testing). */
+const NVIDIA_MISTRAL_MODEL = 'mistralai/mistral-large-4-1t-a52b'
+
 /** Build the provider chain for this request (NVIDIA direct first, OpenRouter as fallback). */
 function providerChain(): Provider[] {
   const chain: Provider[] = []
@@ -159,6 +167,19 @@ function providerChain(): Provider[] {
     chain.push({
       name: `nvidia:bolt-e4b#${i + 1}`,
       model: NVIDIA_MODEL,
+      url: NVIDIA_URL,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+    })
+  }
+  // mistral-large fallback entries (after every bolt slot): slower but the
+  // strongest reader when bolt is unavailable — a second layer of resilience
+  for (const [i, key] of nvKeys.entries()) {
+    chain.push({
+      name: `nvidia:mistral-large#${i + 1}`,
+      model: NVIDIA_MISTRAL_MODEL,
       url: NVIDIA_URL,
       headers: {
         'Content-Type': 'application/json',
@@ -272,6 +293,13 @@ export async function zaiCreateVision(body: {
       if (p.name.startsWith('zai:')) {
         // thinking is a z.ai extension; other providers reject unknown fields
         requestBody.thinking = body.thinking ?? { type: 'disabled' }
+      } else if (p.name.startsWith('nvidia:mistral')) {
+        // reasoning model: 'low' effort completes in 2-4 min; 'high' exceeds
+        // 5 minutes on this prompt (timed out 6/6 in the benchmark)
+        requestBody.max_tokens = 16384
+        requestBody.temperature = 0.2
+        requestBody.reasoning_effort = 'low'
+        requestBody.stream = false
       } else if (p.name.startsWith('nvidia:')) {
         // NVIDIA direct: explicit sampling params (their recommended defaults)
         requestBody.max_tokens = 8192

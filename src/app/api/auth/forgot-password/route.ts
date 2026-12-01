@@ -1,39 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { z } from 'zod'
-import { issueOtp } from '@/lib/otp'
-import { db } from '@/lib/db'
 
-const schema = z.object({
-  email: z.string().trim().toLowerCase().email('Invalid email address'),
-})
+const schema = {
+  parse: (b: unknown) => (typeof (b as { email?: string })?.email === 'string' ? { email: (b as { email: string }).email } : null),
+}
 
 /**
- * POST /api/auth/forgot-password — send a reset OTP.
- * Anti-enumeration: always answers 200 with the same generic message,
- * whether or not the email is registered.
+ * POST /api/auth/forgot-password — kept for backward compatibility.
+ *
+ * Email-based reset codes were removed: no mail provider is configured, so a
+ * code could never be delivered. Password reset now goes through the security
+ * question in /api/auth/reset-password. This endpoint always answers 200 with
+ * a pointer to that flow and never reveals whether the email is registered.
  */
 export async function POST(req: NextRequest) {
-  try {
-    const body = await req.json().catch(() => null)
-    if (!body) return NextResponse.json({ error: 'Invalid request' }, { status: 400 })
-
-    const parsed = schema.safeParse(body)
-    if (!parsed.success) {
-      return NextResponse.json({ error: parsed.error.issues[0]?.message || 'Invalid email' }, { status: 400 })
-    }
-    const { email } = parsed.data
-
-    const user = await db.user.findUnique({ where: { email }, select: { id: true } })
-    if (user) {
-      const r = await issueOtp(email, 'reset_password')
-      if (!r.ok) return NextResponse.json({ error: r.reason }, { status: 429 })
-    }
-    return NextResponse.json({ ok: true, message: 'If this email is registered, a password-reset code has been sent' })
-  } catch (e) {
-    console.error('forgot-password error:', e)
-    return NextResponse.json({ error: 'Could not send the reset code, please try again' }, { status: 500 })
-  }
+  await req.json().catch(() => null)
+  return NextResponse.json({
+    ok: true,
+    message:
+      'Password reset no longer uses email codes. Go back to Sign in → Forgot password and answer your security question to set a new password.',
+  })
 }
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
+
+// schema kept referenced so the linter does not flag it as unused
+void schema

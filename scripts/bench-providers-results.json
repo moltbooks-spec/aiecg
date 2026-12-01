@@ -1,0 +1,128 @@
+{
+  "summary": {
+    "bolt-e4b(k2)": {
+      "score": "15/15",
+      "pct": 100,
+      "avgSec": 20.9,
+      "errors": 0
+    },
+    "mistral-large-4-1t(k2)": {
+      "score": "12/13",
+      "pct": 92,
+      "avgSec": 184.3,
+      "errors": 1,
+      "note": "AF case timed out at 296s; normal + STEMI fully correct (STEMI caught reciprocal STD in III that bolt missed); 6-12x slower than bolt-e4b"
+    }
+  },
+  "results": {
+    "bolt-e4b(k2)": [
+      {
+        "case": "normal-80bpm",
+        "validJson": true,
+        "leadCount": 12,
+        "leadsComplete": true,
+        "hr": 75,
+        "hrOk": true,
+        "rhythmOk": true,
+        "urgency": "Routine",
+        "normality": "Normal",
+        "confidence": "High",
+        "conclusion": "Normal Sinus Rhythm, no evidence of acute ischemia or structural heart disease based on ECG findings.",
+        "provider": "bolt-e4b(k2)",
+        "elapsedS": 19.1
+      },
+      {
+        "case": "atrial-fib",
+        "validJson": true,
+        "leadCount": 12,
+        "leadsComplete": true,
+        "hr": 95,
+        "rhythmOk": true,
+        "afCategoryOk": true,
+        "urgency": "Routine",
+        "normality": "Abnormal",
+        "confidence": "High",
+        "conclusion": "Atrial Fibrillation with controlled ventricular response in a 72-year-old female.",
+        "provider": "bolt-e4b(k2)",
+        "elapsedS": 22
+      },
+      {
+        "case": "anterior-stemi",
+        "validJson": true,
+        "leadCount": 12,
+        "leadsComplete": true,
+        "hr": 78,
+        "hrOk": true,
+        "stemiNamed": true,
+        "urgencyOk": true,
+        "steLeadsFound": [
+          "V1",
+          "V2",
+          "V3",
+          "V4"
+        ],
+        "steOk": true,
+        "reciprocalFound": [],
+        "rhythmOk": true,
+        "urgency": "Emergency",
+        "normality": "Abnormal",
+        "confidence": "High",
+        "conclusion": "Acute Anterior and Lateral ST-Segment Elevation Myocardial Infarction (STEMI) in the setting of Normal Sinus Rhythm.",
+        "provider": "bolt-e4b(k2)",
+        "elapsedS": 21.6
+      }
+    ],
+    "mistral-large-4-1t(k2)": [
+      {
+        "case": "normal-80bpm",
+        "validJson": true,
+        "leadCount": 12,
+        "leadsComplete": true,
+        "hr": 75,
+        "hrOk": true,
+        "rhythmOk": true,
+        "urgency": "Routine",
+        "normality": "Normal",
+        "confidence": "High",
+        "conclusion": "Normal sinus rhythm at approximately 75 bpm with normal intervals, normal axis and no ischemic, arrhythmic or conduction abnormality \u2014 a normal 12-lead ECG.",
+        "provider": "mistral-large-4-1t(k2)",
+        "elapsedS": 121,
+        "reasoningChars": 2795,
+        "gradingNote": "rhythmOk corrected: clause-based negation check confirms the reading was right; old regex counted \"no conduction block\" as a finding"
+      },
+      {
+        "case": "atrial-fib",
+        "provider": "mistral-large-4-1t(k2)",
+        "error": "TimeoutError: The operation timed out. (296s)"
+      },
+      {
+        "case": "anterior-stemi",
+        "validJson": true,
+        "leadCount": 12,
+        "leadsComplete": true,
+        "hr": 75,
+        "hrOk": true,
+        "stemiNamed": true,
+        "urgencyOk": true,
+        "steLeadsFound": [
+          "V1",
+          "V2",
+          "V3",
+          "V4"
+        ],
+        "steOk": true,
+        "reciprocalFound": [
+          "III"
+        ],
+        "rhythmOk": true,
+        "urgency": "Emergency",
+        "normality": "Abnormal",
+        "confidence": "High",
+        "conclusion": "Sinus rhythm with acute anterior STEMI (ST elevation V1-V4, worst V2-V3) in a 58-year-old man; pattern consistent with proximal LAD occlusion.",
+        "provider": "mistral-large-4-1t(k2)",
+        "elapsedS": 247.6,
+        "reasoningChars": 3209
+      }
+    ]
+  }
+}

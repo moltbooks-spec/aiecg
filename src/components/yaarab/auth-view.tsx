@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -15,7 +15,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useToast } from '@/hooks/use-toast'
 import type { AuthUser } from '@/types/ecg'
-import { ArrowLeft, Building2, HeartPulse, Lock, Mail, RotateCcw, ShieldCheck, Stethoscope, UserRound } from 'lucide-react'
+import { ArrowLeft, Building2, HeartPulse, Lock, Mail, ShieldCheck, Stethoscope, UserRound } from 'lucide-react'
 import { EcgLine, AiecgLogo } from './ecg-visuals'
 
 const SPECIALTIES = [
@@ -28,21 +28,13 @@ const SPECIALTIES = [
   'Other',
 ]
 
-/** Resend cooldown countdown (60s) shared by every OTP step. */
-function useResendCooldown() {
-  const [left, setLeft] = useState(0)
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null)
-  useEffect(() => {
-    if (left <= 0 && timer.current) {
-      clearInterval(timer.current)
-      timer.current = null
-    } else if (left > 0 && !timer.current) {
-      timer.current = setInterval(() => setLeft((l) => l - 1), 1000)
-    }
-  }, [left])
-  const start = (s = 60) => setLeft(s)
-  return { left, start }
-}
+/** Suggested security questions (the doctor may also type their own). */
+const RESET_QUESTIONS = [
+  'What is your mother\'s maiden name?',
+  'What was the name of your first pet?',
+  'In which city was your first hospital job?',
+  'What was your medical school class year?',
+]
 
 export function AuthView({
   onAuthed,
@@ -58,8 +50,6 @@ export function AuthView({
   // ---- login state ----
   const [loginEmail, setLoginEmail] = useState('')
   const [loginPassword, setLoginPassword] = useState('')
-  const [loginOtp, setLoginOtp] = useState('')
-  const [loginOtpStep, setLoginOtpStep] = useState(false) // step 2: enter code
 
   // ---- register state ----
   const [doctorName, setDoctorName] = useState('')
@@ -68,16 +58,15 @@ export function AuthView({
   const [regEmail, setRegEmail] = useState('')
   const [regPassword, setRegPassword] = useState('')
   const [regPassword2, setRegPassword2] = useState('')
-  const [regOtp, setRegOtp] = useState('')
-  const [regOtpStep, setRegOtpStep] = useState(false) // step 2: enter code
+  const [resetQuestion, setResetQuestion] = useState(RESET_QUESTIONS[0])
+  const [resetAnswer, setResetAnswer] = useState('')
 
   // ---- forgot/reset state ----
   const [forgotEmail, setForgotEmail] = useState('')
-  const [resetOtp, setResetOtp] = useState('')
+  const [forgotQuestion, setForgotQuestion] = useState<string | null>(null)
+  const [forgotAnswer, setForgotAnswer] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [newPassword2, setNewPassword2] = useState('')
-
-  const cooldown = useResendCooldown()
 
   async function api(path: string, body: unknown): Promise<{ res: Response; data: Record<string, unknown> }> {
     const res = await fetch(path, {
@@ -95,42 +84,17 @@ export function AuthView({
     e?.preventDefault()
     setLoading(true)
     try {
-      // step 1: password -> server sends OTP; step 2: password + otp -> session
       const { res, data } = await api('/api/auth/login', {
         email: loginEmail,
         password: loginPassword,
-        ...(loginOtpStep && loginOtp ? { otp: loginOtp } : {}),
       })
       if (!res.ok) {
         toast({ title: 'Sign-in failed', description: String(data.error || 'Check your details'), variant: 'destructive' })
         return
       }
-      if (data.otpRequired) {
-        setLoginOtpStep(true)
-        cooldown.start()
-        toast({ title: 'Verification code sent', description: 'Enter the 6-digit code we emailed you' })
-        return
-      }
       onAuthed(data.user as AuthUser)
     } catch {
       toast({ title: 'Network error', description: 'Could not reach the server', variant: 'destructive' })
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  async function resendLoginOtp() {
-    setLoading(true)
-    try {
-      const { res, data } = await api('/api/auth/login', { email: loginEmail, password: loginPassword })
-      if (!res.ok) {
-        toast({ title: 'Could not resend', description: String(data.error || ''), variant: 'destructive' })
-        return
-      }
-      if (data.otpRequired) {
-        cooldown.start()
-        toast({ title: 'New code sent', description: 'Check your email inbox' })
-      }
     } finally {
       setLoading(false)
     }
@@ -144,28 +108,20 @@ export function AuthView({
       toast({ title: 'Passwords do not match', variant: 'destructive' })
       return
     }
+    if (!resetAnswer.trim()) {
+      toast({ title: 'Security answer required', description: 'You will need it to recover your password', variant: 'destructive' })
+      return
+    }
     setLoading(true)
     try {
-      if (!regOtpStep) {
-        // step 1: send the verification code for this email
-        const { res, data } = await api('/api/auth/otp/send', { email: regEmail, purpose: 'verify_email' })
-        if (!res.ok) {
-          toast({ title: 'Could not send the code', description: String(data.error || ''), variant: 'destructive' })
-          return
-        }
-        setRegOtpStep(true)
-        cooldown.start()
-        toast({ title: 'Verification code sent', description: `Enter the 6-digit code sent to ${regEmail}` })
-        return
-      }
-      // step 2: create the account with the code
       const { res, data } = await api('/api/auth/register', {
         doctorName,
         hospitalName,
         specialty: specialty || '',
         email: regEmail,
         password: regPassword,
-        otp: regOtp,
+        resetQuestion,
+        resetAnswer,
       })
       if (!res.ok) {
         toast({ title: 'Account creation failed', description: String(data.error || 'Check your details'), variant: 'destructive' })
@@ -180,34 +136,24 @@ export function AuthView({
     }
   }
 
-  async function resendRegisterOtp() {
-    setLoading(true)
-    try {
-      const { res, data } = await api('/api/auth/otp/send', { email: regEmail, purpose: 'verify_email' })
-      if (!res.ok) {
-        toast({ title: 'Could not resend', description: String(data.error || ''), variant: 'destructive' })
-        return
-      }
-      cooldown.start()
-      toast({ title: 'New code sent', description: 'Check your email inbox' })
-    } finally {
-      setLoading(false)
-    }
-  }
-
   // ------------------------------------------------------------ forgot / reset
 
-  async function submitForgot(e?: React.FormEvent) {
+  async function loadResetQuestion(e?: React.FormEvent) {
     e?.preventDefault()
     setLoading(true)
     try {
-      const { res, data } = await api('/api/auth/forgot-password', { email: forgotEmail })
-      if (!res.ok) {
-        toast({ title: 'Could not send the code', description: String(data.error || ''), variant: 'destructive' })
-        return
+      const res = await fetch(`/api/auth/reset-password?email=${encodeURIComponent(forgotEmail)}`)
+      const data = (await res.json().catch(() => ({}))) as { question?: string | null }
+      if (data.question) {
+        setForgotQuestion(data.question)
+      } else {
+        // generic: never reveal whether the email is registered
+        setForgotQuestion('')
+        toast({
+          title: 'No security question found',
+          description: 'If this account exists, it was created before security questions were added. Contact the site administrator to recover it.',
+        })
       }
-      cooldown.start()
-      toast({ title: 'Reset code sent', description: 'If this email is registered, a reset code is on its way' })
     } catch {
       toast({ title: 'Network error', description: 'Could not reach the server', variant: 'destructive' })
     } finally {
@@ -225,7 +171,7 @@ export function AuthView({
     try {
       const { res, data } = await api('/api/auth/reset-password', {
         email: forgotEmail,
-        otp: resetOtp,
+        answer: forgotAnswer,
         newPassword,
       })
       if (!res.ok) {
@@ -236,10 +182,9 @@ export function AuthView({
       setTab('login')
       setLoginEmail(forgotEmail)
       setLoginPassword('')
-      setLoginOtp('')
-      setLoginOtpStep(false)
       setForgotEmail('')
-      setResetOtp('')
+      setForgotQuestion(null)
+      setForgotAnswer('')
       setNewPassword('')
       setNewPassword2('')
     } catch {
@@ -249,40 +194,39 @@ export function AuthView({
     }
   }
 
-  // ------------------------------------------------------------ shared OTP input block
+  // ------------------------------------------------------------ security-question block (register)
 
-  const otpField = (
-    id: string,
-    value: string,
-    onChange: (v: string) => void,
-  ) => (
-    <div className="space-y-1.5">
-      <Label htmlFor={id}>Email verification code</Label>
-      <div className="relative">
-        <ShieldCheck className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-teal-600" />
+  const resetQuestionField = (
+    <>
+      <div className="space-y-1.5">
+        <Label htmlFor="reg-question">Security question</Label>
+        <Select value={resetQuestion} onValueChange={setResetQuestion}>
+          <SelectTrigger id="reg-question" className="w-full">
+            <div className="flex items-center gap-2 text-muted-foreground">
+              <ShieldCheck className="h-4 w-4" />
+              <SelectValue placeholder="Choose a security question" />
+            </div>
+          </SelectTrigger>
+          <SelectContent>
+            {RESET_QUESTIONS.map((q) => (
+              <SelectItem key={q} value={q}>{q}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="reg-answer">Your answer</Label>
         <Input
-          id={id}
-          inputMode="numeric"
-          autoComplete="one-time-code"
-          placeholder="6-digit code"
-          className="ps-9 tracking-[0.4em] font-bold text-base"
-          value={value}
-          onChange={(e) => onChange(e.target.value.replace(/\D/g, '').slice(0, 6))}
+          id="reg-answer"
+          placeholder="Remember this — it recovers your password"
+          value={resetAnswer}
+          onChange={(e) => setResetAnswer(e.target.value)}
           required
+          minLength={2}
+          maxLength={120}
         />
       </div>
-    </div>
-  )
-
-  const resendButton = (onResend: () => void) => (
-    <button
-      type="button"
-      disabled={cooldown.left > 0 || loading}
-      onClick={onResend}
-      className="text-xs font-bold text-teal-700 hover:text-teal-900 disabled:text-slate-400"
-    >
-      {cooldown.left > 0 ? `Resend code in ${cooldown.left}s` : 'Resend code'}
-    </button>
+    </>
   )
 
   return (
@@ -335,83 +279,110 @@ export function AuthView({
                 <HeartPulse className="h-6 w-6 text-teal-700" />
               </div>
               <CardTitle className="text-xl font-extrabold text-slate-900">
-                {tab === 'login' ? (loginOtpStep ? 'Enter verification code' : 'Sign In')
-                  : tab === 'register' ? (regOtpStep ? 'Verify your email' : 'New Hospital Account')
+                {tab === 'login' ? 'Sign In'
+                  : tab === 'register' ? 'New Hospital Account'
                   : 'Reset password'}
               </CardTitle>
               <CardDescription>
                 {tab === 'login'
-                  ? loginOtpStep
-                    ? `We sent a 6-digit code to ${loginEmail}`
-                    : 'Enter your account details to continue to the dashboard'
+                  ? 'Enter your account details to continue to the dashboard'
                   : tab === 'register'
-                  ? regOtpStep
-                    ? `Enter the 6-digit code sent to ${regEmail}`
-                    : 'Create an account for your hospital or medical center in a minute'
-                  : 'Enter your email and the reset code we sent you'}
+                  ? 'Create an account for your hospital or medical center in a minute'
+                  : 'Answer your security question to set a new password'}
               </CardDescription>
             </CardHeader>
             <CardContent>
               {tab === 'forgot' ? (
-                /* ---------- forgot / reset ---------- */
-                <form className="space-y-4" onSubmit={submitReset}>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="forgot-email">Email</Label>
-                    <div className="relative">
-                      <Mail className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                      <Input
-                        id="forgot-email"
-                        type="email"
-                        placeholder="doctor@hospital.com"
-                        className="ps-9"
-                        value={forgotEmail}
-                        onChange={(e) => setForgotEmail(e.target.value)}
-                        required
-                      />
-                    </div>
-                  </div>
-                  {otpField('reset-otp', resetOtp, setResetOtp)}
-                  <div className="grid grid-cols-2 gap-3">
+                /* ---------- forgot / reset (security question) ---------- */
+                forgotQuestion ? (
+                  <form className="space-y-4" onSubmit={submitReset}>
                     <div className="space-y-1.5">
-                      <Label htmlFor="new-password">New password</Label>
-                      <Input
-                        id="new-password"
-                        type="password"
-                        placeholder="At least 8 characters"
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        required
-                        minLength={8}
-                      />
+                      <Label>Security question</Label>
+                      <p className="text-sm font-medium text-slate-700 bg-teal-50 border border-teal-100 rounded-lg px-3 py-2.5 leading-relaxed">
+                        {forgotQuestion}
+                      </p>
                     </div>
                     <div className="space-y-1.5">
-                      <Label htmlFor="new-password2">Confirm</Label>
+                      <Label htmlFor="forgot-answer">Your answer</Label>
                       <Input
-                        id="new-password2"
-                        type="password"
-                        placeholder="••••••••"
-                        value={newPassword2}
-                        onChange={(e) => setNewPassword2(e.target.value)}
+                        id="forgot-answer"
+                        placeholder="Type your answer exactly as you set it"
+                        value={forgotAnswer}
+                        onChange={(e) => setForgotAnswer(e.target.value)}
                         required
-                        minLength={8}
+                        minLength={2}
+                        maxLength={120}
                       />
                     </div>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    {resendButton(() => submitForgot())}
-                    <button type="button" onClick={() => setTab('login')} className="text-xs font-bold text-slate-500 hover:text-teal-700">
-                      Back to sign in
-                    </button>
-                  </div>
-                  <Button type="submit" disabled={loading} className="w-full h-11 font-bold bg-teal-700 hover:bg-teal-800">
-                    {loading ? 'Updating…' : 'Set new password'}
-                  </Button>
-                  <p className="text-xs text-slate-500 text-center">
-                    First time here? Send the code first — it works as one flow: enter your email, receive the code, set the new password.
-                  </p>
-                </form>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="new-password">New password</Label>
+                        <Input
+                          id="new-password"
+                          type="password"
+                          placeholder="At least 8 characters"
+                          value={newPassword}
+                          onChange={(e) => setNewPassword(e.target.value)}
+                          required
+                          minLength={8}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="new-password2">Confirm</Label>
+                        <Input
+                          id="new-password2"
+                          type="password"
+                          placeholder="••••••••"
+                          value={newPassword2}
+                          onChange={(e) => setNewPassword2(e.target.value)}
+                          required
+                          minLength={8}
+                        />
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span />
+                      <button type="button" onClick={() => { setTab('login'); setForgotQuestion(null) }} className="text-xs font-bold text-slate-500 hover:text-teal-700">
+                        Back to sign in
+                      </button>
+                    </div>
+                    <Button type="submit" disabled={loading} className="w-full h-11 font-bold bg-teal-700 hover:bg-teal-800">
+                      {loading ? 'Updating…' : 'Set new password'}
+                    </Button>
+                  </form>
+                ) : (
+                  <form className="space-y-4" onSubmit={loadResetQuestion}>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="forgot-email">Email</Label>
+                      <div className="relative">
+                        <Mail className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                        <Input
+                          id="forgot-email"
+                          type="email"
+                          placeholder="doctor@hospital.com"
+                          className="ps-9"
+                          value={forgotEmail}
+                          onChange={(e) => setForgotEmail(e.target.value)}
+                          required
+                        />
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span />
+                      <button type="button" onClick={() => setTab('login')} className="text-xs font-bold text-slate-500 hover:text-teal-700">
+                        Back to sign in
+                      </button>
+                    </div>
+                    <Button type="submit" disabled={loading} className="w-full h-11 font-bold bg-teal-700 hover:bg-teal-800">
+                      {loading ? 'Checking…' : 'Continue'}
+                    </Button>
+                    <p className="text-xs text-slate-500 text-center">
+                      Your security question appears next. If this account predates security questions, contact the site administrator to recover it.
+                    </p>
+                  </form>
+                )
               ) : (
-                <Tabs value={tab} onValueChange={(v) => { setTab(v as 'login' | 'register'); setLoginOtpStep(false); setLoginOtp(''); setRegOtpStep(false); setRegOtp('') }}>
+                <Tabs value={tab} onValueChange={(v) => { setTab(v as 'login' | 'register'); setForgotQuestion(null) }}>
                   <TabsList className="grid w-full grid-cols-2 mb-5">
                     <TabsTrigger value="login" className="font-bold">Sign In</TabsTrigger>
                     <TabsTrigger value="register" className="font-bold">Register</TabsTrigger>
@@ -420,60 +391,47 @@ export function AuthView({
                   {/* ---------- login ---------- */}
                   <TabsContent value="login">
                     <form className="space-y-4" onSubmit={submitLogin}>
-                      {!loginOtpStep && (
-                        <>
-                          <div className="space-y-1.5">
-                            <Label htmlFor="login-email">Email</Label>
-                            <div className="relative">
-                              <Mail className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                              <Input
-                                id="login-email"
-                                type="email"
-                                placeholder="doctor@hospital.com"
-                                className="ps-9"
-                                value={loginEmail}
-                                onChange={(e) => setLoginEmail(e.target.value)}
-                                required
-                              />
-                            </div>
-                          </div>
-                          <div className="space-y-1.5">
-                            <div className="flex items-center justify-between">
-                              <Label htmlFor="login-password">Password</Label>
-                              <button
-                                type="button"
-                                onClick={() => { setTab('forgot'); setForgotEmail(loginEmail) }}
-                                className="text-xs font-bold text-teal-700 hover:text-teal-900"
-                              >
-                                Forgot password?
-                              </button>
-                            </div>
-                            <div className="relative">
-                              <Lock className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                              <Input
-                                id="login-password"
-                                type="password"
-                                placeholder="••••••••"
-                                className="ps-9"
-                                value={loginPassword}
-                                onChange={(e) => setLoginPassword(e.target.value)}
-                                required
-                              />
-                            </div>
-                          </div>
-                        </>
-                      )}
-                      {loginOtpStep && otpField('login-otp', loginOtp, setLoginOtp)}
-                      <div className="flex items-center justify-between">
-                        {loginOtpStep ? resendButton(resendLoginOtp) : <span />}
-                        {loginOtpStep && (
-                          <button type="button" onClick={() => { setLoginOtpStep(false); setLoginOtp('') }} className="text-xs font-bold text-slate-500 hover:text-teal-700">
-                            Change account
+                      <div className="space-y-1.5">
+                        <Label htmlFor="login-email">Email</Label>
+                        <div className="relative">
+                          <Mail className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                          <Input
+                            id="login-email"
+                            type="email"
+                            placeholder="doctor@hospital.com"
+                            className="ps-9"
+                            value={loginEmail}
+                            onChange={(e) => setLoginEmail(e.target.value)}
+                            required
+                          />
+                        </div>
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <Label htmlFor="login-password">Password</Label>
+                          <button
+                            type="button"
+                            onClick={() => { setTab('forgot'); setForgotEmail(loginEmail) }}
+                            className="text-xs font-bold text-teal-700 hover:text-teal-900"
+                          >
+                            Forgot password?
                           </button>
-                        )}
+                        </div>
+                        <div className="relative">
+                          <Lock className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                          <Input
+                            id="login-password"
+                            type="password"
+                            placeholder="••••••••"
+                            className="ps-9"
+                            value={loginPassword}
+                            onChange={(e) => setLoginPassword(e.target.value)}
+                            required
+                          />
+                        </div>
                       </div>
                       <Button type="submit" disabled={loading} className="w-full h-11 font-bold bg-teal-700 hover:bg-teal-800">
-                        {loading ? 'Verifying…' : loginOtpStep ? 'Verify & sign in' : 'Sign in to dashboard'}
+                        {loading ? 'Signing in…' : 'Sign in to dashboard'}
                       </Button>
                     </form>
                   </TabsContent>
@@ -481,114 +439,98 @@ export function AuthView({
                   {/* ---------- register ---------- */}
                   <TabsContent value="register">
                     <form className="space-y-4" onSubmit={submitRegister}>
-                      {!regOtpStep && (
-                        <>
-                          <div className="space-y-1.5">
-                            <Label htmlFor="reg-doctor">Physician name</Label>
-                            <div className="relative">
-                              <UserRound className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                              <Input
-                                id="reg-doctor"
-                                placeholder="Dr. John Smith"
-                                className="ps-9"
-                                value={doctorName}
-                                onChange={(e) => setDoctorName(e.target.value)}
-                                required
-                                minLength={2}
-                              />
-                            </div>
-                          </div>
-                          <div className="space-y-1.5">
-                            <Label htmlFor="reg-hospital">Hospital / center name</Label>
-                            <div className="relative">
-                              <Building2 className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                              <Input
-                                id="reg-hospital"
-                                placeholder="King Faisal Specialist Hospital"
-                                className="ps-9"
-                                value={hospitalName}
-                                onChange={(e) => setHospitalName(e.target.value)}
-                                required
-                                minLength={2}
-                              />
-                            </div>
-                          </div>
-                          <div className="space-y-1.5">
-                            <Label>Specialty (optional)</Label>
-                            <Select value={specialty} onValueChange={setSpecialty}>
-                              <SelectTrigger className="w-full">
-                                <div className="flex items-center gap-2 text-muted-foreground">
-                                  <Stethoscope className="h-4 w-4" />
-                                  <SelectValue placeholder="Choose your specialty" />
-                                </div>
-                              </SelectTrigger>
-                              <SelectContent>
-                                {SPECIALTIES.map((s) => (
-                                  <SelectItem key={s} value={s}>{s}</SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          </div>
-                          <div className="space-y-1.5">
-                            <Label htmlFor="reg-email">Work email</Label>
-                            <div className="relative">
-                              <Mail className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                              <Input
-                                id="reg-email"
-                                type="email"
-                                placeholder="doctor@hospital.com"
-                                className="ps-9"
-                                value={regEmail}
-                                onChange={(e) => setRegEmail(e.target.value)}
-                                required
-                              />
-                            </div>
-                          </div>
-                          <div className="grid grid-cols-2 gap-3">
-                            <div className="space-y-1.5">
-                              <Label htmlFor="reg-password">Password</Label>
-                              <Input
-                                id="reg-password"
-                                type="password"
-                                placeholder="At least 8 characters"
-                                className="ps-3"
-                                value={regPassword}
-                                onChange={(e) => setRegPassword(e.target.value)}
-                                required
-                                minLength={8}
-                              />
-                            </div>
-                            <div className="space-y-1.5">
-                              <Label htmlFor="reg-password2">Confirm password</Label>
-                              <Input
-                                id="reg-password2"
-                                type="password"
-                                placeholder="••••••••"
-                                className="ps-3"
-                                value={regPassword2}
-                                onChange={(e) => setRegPassword2(e.target.value)}
-                                required
-                                minLength={8}
-                              />
-                            </div>
-                          </div>
-                        </>
-                      )}
-                      {regOtpStep && otpField('reg-otp', regOtp, setRegOtp)}
-                      <div className="flex items-center justify-between">
-                        {regOtpStep ? resendButton(resendRegisterOtp) : <span />}
-                        {regOtpStep && (
-                          <button type="button" onClick={() => { setRegOtpStep(false); setRegOtp('') }} className="text-xs font-bold text-slate-500 hover:text-teal-700">
-                            Edit details
-                          </button>
-                        )}
+                      <div className="space-y-1.5">
+                        <Label htmlFor="reg-doctor">Physician name</Label>
+                        <div className="relative">
+                          <UserRound className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                          <Input
+                            id="reg-doctor"
+                            placeholder="Dr. John Smith"
+                            className="ps-9"
+                            value={doctorName}
+                            onChange={(e) => setDoctorName(e.target.value)}
+                            required
+                            minLength={2}
+                          />
+                        </div>
                       </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="reg-hospital">Hospital / center name</Label>
+                        <div className="relative">
+                          <Building2 className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                          <Input
+                            id="reg-hospital"
+                            placeholder="King Faisal Specialist Hospital"
+                            className="ps-9"
+                            value={hospitalName}
+                            onChange={(e) => setHospitalName(e.target.value)}
+                            required
+                            minLength={2}
+                          />
+                        </div>
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label>Specialty (optional)</Label>
+                        <Select value={specialty} onValueChange={setSpecialty}>
+                          <SelectTrigger className="w-full">
+                            <div className="flex items-center gap-2 text-muted-foreground">
+                              <Stethoscope className="h-4 w-4" />
+                              <SelectValue placeholder="Choose your specialty" />
+                            </div>
+                          </SelectTrigger>
+                          <SelectContent>
+                            {SPECIALTIES.map((s) => (
+                              <SelectItem key={s} value={s}>{s}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="reg-email">Work email</Label>
+                        <div className="relative">
+                          <Mail className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                          <Input
+                            id="reg-email"
+                            type="email"
+                            placeholder="doctor@hospital.com"
+                            className="ps-9"
+                            value={regEmail}
+                            onChange={(e) => setRegEmail(e.target.value)}
+                            required
+                          />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-1.5">
+                          <Label htmlFor="reg-password">Password</Label>
+                          <Input
+                            id="reg-password"
+                            type="password"
+                            placeholder="At least 8 characters"
+                            className="ps-3"
+                            value={regPassword}
+                            onChange={(e) => setRegPassword(e.target.value)}
+                            required
+                            minLength={8}
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <Label htmlFor="reg-password2">Confirm password</Label>
+                          <Input
+                            id="reg-password2"
+                            type="password"
+                            placeholder="••••••••"
+                            className="ps-3"
+                            value={regPassword2}
+                            onChange={(e) => setRegPassword2(e.target.value)}
+                            required
+                            minLength={8}
+                          />
+                        </div>
+                      </div>
+                      {resetQuestionField}
                       <Button type="submit" disabled={loading} className="w-full h-11 font-bold bg-teal-700 hover:bg-teal-800">
-                        {loading
-                          ? 'Working…'
-                          : regOtpStep
-                          ? 'Verify & create account'
-                          : 'Send code & continue'}
+                        {loading ? 'Working…' : 'Create account'}
                       </Button>
                     </form>
                   </TabsContent>

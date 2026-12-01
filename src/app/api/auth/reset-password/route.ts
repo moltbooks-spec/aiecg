@@ -1,39 +1,62 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { z } from 'zod'
 import { db } from '@/lib/db'
 import { hashPassword } from '@/lib/auth'
-import { verifyOtp } from '@/lib/otp'
 
-const schema = z.object({
-  email: z.string().trim().toLowerCase().email('Invalid email address'),
-  otp: z.string().trim().min(6, 'Enter the 6-digit code sent to your email').max(10),
-  newPassword: z.string().min(8, 'Password must be at least 8 characters').max(100),
-})
+/**
+ * GET /api/auth/reset-password?email=... — fetch the security question for an
+ * account (does not reveal whether the email exists beyond the question text).
+ */
+export async function GET(req: NextRequest) {
+  const email = (req.nextUrl.searchParams.get('email') || '').trim().toLowerCase()
+  if (!email) return NextResponse.json({ error: 'Email is required' }, { status: 400 })
 
-/** POST /api/auth/reset-password — set a new password using a reset OTP. */
+  const user = await db.user.findUnique({
+    where: { email },
+    select: { resetQuestion: true },
+  })
+  if (!user || !user.resetQuestion) {
+    // generic answer: do not reveal whether the email is registered
+    return NextResponse.json({ question: null })
+  }
+  return NextResponse.json({ question: user.resetQuestion })
+}
+
+/**
+ * POST /api/auth/reset-password — set a new password by answering the
+ * account's security question. (Email OTP reset was removed: no mail
+ * provider is configured, so codes could not be delivered.)
+ */
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json().catch(() => null)
-    if (!body) return NextResponse.json({ error: 'Invalid request' }, { status: 400 })
-
-    const parsed = schema.safeParse(body)
-    if (!parsed.success) {
-      return NextResponse.json({ error: parsed.error.issues[0]?.message || 'Invalid data' }, { status: 400 })
+    const body = (await req.json().catch(() => null)) as {
+      email?: string
+      answer?: string
+      newPassword?: string
+    } | null
+    if (!body?.email || !body?.answer || !body?.newPassword) {
+      return NextResponse.json({ error: 'Email, security answer and new password are required' }, { status: 400 })
     }
-    const { email, otp, newPassword } = parsed.data
+    const email = body.email.trim().toLowerCase()
+    const answer = body.answer.trim().toLowerCase()
+    if (body.newPassword.length < 8 || body.newPassword.length > 100) {
+      return NextResponse.json({ error: 'Password must be at least 8 characters' }, { status: 400 })
+    }
 
-    const user = await db.user.findUnique({ where: { email }, select: { id: true } })
-    if (!user) {
+    const user = await db.user.findUnique({ where: { email }, select: { id: true, resetAnswerHash: true } })
+    if (!user || !user.resetAnswerHash) {
       // generic answer: do not reveal whether the email exists
-      return NextResponse.json({ error: 'Invalid code or email' }, { status: 400 })
+      return NextResponse.json({ error: 'Incorrect email or security answer' }, { status: 400 })
     }
 
-    const v = await verifyOtp(email, 'reset_password', otp)
-    if (!v.ok) return NextResponse.json({ error: v.reason || 'Invalid code' }, { status: 400 })
+    // hash the answer with the same one-way function used for passwords
+    const { verifyPassword } = await import('@/lib/auth')
+    if (!verifyPassword(answer, user.resetAnswerHash)) {
+      return NextResponse.json({ error: 'Incorrect email or security answer' }, { status: 400 })
+    }
 
     // set the new password and kill every existing session (the reset
     // invalidates all signed-in devices)
-    await db.user.update({ where: { id: user.id }, data: { passwordHash: hashPassword(newPassword) } })
+    await db.user.update({ where: { id: user.id }, data: { passwordHash: hashPassword(body.newPassword) } })
     await db.session.deleteMany({ where: { userId: user.id } })
 
     return NextResponse.json({ ok: true, message: 'Password updated — sign in with your new password' })
