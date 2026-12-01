@@ -32,6 +32,15 @@ export interface EcgReportAnalysis {
   normality?: string | null
   urgency?: string | null
   findings?: string[] | null
+  rhythmAssessment?: {
+    category?: string | null
+    scpCode?: string | null
+    rrIrregularity?: string | null
+    pQrsRelation?: string | null
+    ventricularRate?: number | null
+    reasoning?: string | null
+    urgencyImpact?: string | null
+  } | null
   conclusion?: string | null
   recommendations?: string[] | null
   leadFindings?: Array<{
@@ -481,6 +490,44 @@ export function EcgReportDocument({ data }: { data: EcgReportData }) {
             </View>
           </View>
         </View>
+
+        {/* ---------------- rhythm assessment ---------------- */}
+        {a.rhythmAssessment && a.rhythmAssessment.category && (
+          <View wrap={false}>
+            <View style={styles.sectionTitleRow}>
+              <View style={styles.sectionBar} />
+              <Text style={styles.sectionTitle}>Rhythm Assessment — Arrhythmia Analysis</Text>
+            </View>
+            <View style={styles.paramsGrid}>
+              <View style={styles.paramCell}>
+                <Text style={styles.paramLabel}>RHYTHM CATEGORY</Text>
+                <Text style={styles.paramValue}>{a.rhythmAssessment.category}</Text>
+              </View>
+              <View style={styles.paramCell}>
+                <Text style={styles.paramLabel}>SCP CODE</Text>
+                <Text style={styles.paramValue}>{a.rhythmAssessment.scpCode || '—'}</Text>
+              </View>
+              <View style={styles.paramCell}>
+                <Text style={styles.paramLabel}>RR REGULARITY</Text>
+                <Text style={styles.paramValue}>{a.rhythmAssessment.rrIrregularity || '—'}</Text>
+              </View>
+              <View style={styles.paramCell}>
+                <Text style={styles.paramLabel}>P–QRS RELATION</Text>
+                <Text style={styles.paramValue}>{a.rhythmAssessment.pQrsRelation || '—'}</Text>
+              </View>
+            </View>
+            {a.rhythmAssessment.reasoning ? (
+              <View style={styles.listItemRow}>
+                <Text style={styles.listText}>Reasoning: {a.rhythmAssessment.reasoning}</Text>
+              </View>
+            ) : null}
+            {a.rhythmAssessment.urgencyImpact ? (
+              <View style={styles.listItemRow}>
+                <Text style={styles.listText}>Urgency impact: {a.rhythmAssessment.urgencyImpact}</Text>
+              </View>
+            ) : null}
+          </View>
+        )}
 
         {/* ---------------- findings ---------------- */}
         {findings.length > 0 && (

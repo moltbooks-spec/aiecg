@@ -1,6 +1,6 @@
 import type { EcgCase, DoctorFeedback, User } from '@prisma/client'
 import { db } from '@/lib/db'
-import type { CrossCheckDTO, EcgCaseDTO, LeadFindingDTO, RegionalSummaryDTO } from '@/types/ecg'
+import type { CrossCheckDTO, EcgCaseDTO, LeadFindingDTO, RegionalSummaryDTO, RhythmAssessmentDTO } from '@/types/ecg'
 
 export type { EcgCaseDTO }
 
@@ -84,6 +84,25 @@ function parseCrossCheck(s: string | null): CrossCheckDTO | null {
   }
 }
 
+function parseRhythmAssessment(s: string | null): RhythmAssessmentDTO | null {
+  if (!s) return null
+  try {
+    const obj = JSON.parse(s)
+    if (!obj || typeof obj !== 'object') return null
+    return {
+      category: typeof obj.category === 'string' ? obj.category : 'Other',
+      scpCode: typeof obj.scpCode === 'string' ? obj.scpCode : null,
+      rrIrregularity: typeof obj.rrIrregularity === 'string' ? obj.rrIrregularity : 'Cannot assess',
+      pQrsRelation: typeof obj.pQrsRelation === 'string' ? obj.pQrsRelation : 'Cannot assess',
+      ventricularRate: typeof obj.ventricularRate === 'number' ? obj.ventricularRate : null,
+      reasoning: typeof obj.reasoning === 'string' ? obj.reasoning : '',
+      urgencyImpact: typeof obj.urgencyImpact === 'string' ? obj.urgencyImpact : '',
+    }
+  } catch {
+    return null
+  }
+}
+
 export function serializeCase(
   c: EcgCase & {
     user?: Pick<User, 'doctorName' | 'hospitalName'>
@@ -115,6 +134,7 @@ export function serializeCase(
     normality: c.normality,
     urgency: c.urgency,
     findings: parseJsonArray(c.findingsJson),
+    rhythmAssessment: parseRhythmAssessment(c.rhythmAssessmentJson),
     conclusion: c.conclusion,
     recommendations: parseJsonArray(c.recommendationsJson),
     leadFindings: parseLeadFindings(c.leadFindingsJson),

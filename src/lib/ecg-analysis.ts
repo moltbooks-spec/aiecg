@@ -30,9 +30,20 @@ export interface CrossCheck {
   notes: string
 }
 
+export interface RhythmAssessment {
+  category: 'Sinus' | 'Sinus arrhythmia' | 'Atrial fibrillation' | 'Atrial flutter' | 'Other atrial tachyarrhythmia' | 'Junctional' | 'Ventricular tachycardia' | 'Other'
+  scpCode: string | null
+  rrIrregularity: 'Regular' | 'Slightly irregular' | 'Irregularly irregular' | 'Regular with ectopy' | 'Cannot assess'
+  pQrsRelation: 'Every QRS preceded by one P' | 'No visible P waves' | 'Saw-tooth F waves' | 'Dissociated P and QRS' | 'Retrograde P' | 'Cannot assess'
+  ventricularRate: number | null
+  reasoning: string
+  urgencyImpact: string
+}
+
 export interface EcgAnalysisResult {
   heartRate?: number | null
   rhythm?: string | null
+  rhythmAssessment?: RhythmAssessment | null
   pWave?: string | null
   prInterval?: string | null
   qrsDuration?: string | null
@@ -72,14 +83,58 @@ Strict rules:
 5. Assess global measurements: rhythm, heart rate, P wave, PR interval, QRS complex, QT and QTc intervals, electrical axis, ST segment, T wave, and cycle regularity.
 6. Look for pathological signs: ischemia/infarction (ST elevation or depression, T inversion, pathological Q waves), arrhythmias, chamber enlargement, conduction disorders (blocks), QT prolongation, and other classic visible signs.
 7. Perform the REGIONAL CROSS-CHECK: verify that regional statements are internally consistent (e.g., inferior STE in II/III/aVF with reciprocal STD in I/aVL; tall R + upright T + STD in V1–V3 suggesting posterior MI; STE in aVR with widespread STD suggesting left-main pattern). Report any discrepancies between what single leads show and what the regional summary claims.
-8. Write in concise, correct medical English. The conclusion must be diagnostic and the recommendations practical.
+8. RHYTHM ANALYSIS IS A FIRST-CLASS DIAGNOSTIC TASK, EQUAL TO ISCHEMIA. You must explicitly work through the RHYTHM DECISION TREE below BEFORE writing the rhythm field, and fill the dedicated "rhythmAssessment" object. An ECG with a normal-looking ST segment can still carry an unstable rhythm — never default to "normal sinus rhythm" without checking every branch of the tree.
+
+RHYTHM DECISION TREE (mandatory, in order — pick the FIRST branch that matches the tracing):
+
+STEP 1 — RR REGULARITY: measure R-wave-to-R-wave intervals across the whole rhythm strip.
+  a. ALL RR intervals equal (±<5% variation) → regular rhythm. Go to STEP 2.
+  b. Irregularly irregular RR intervals (no repeating pattern, varying by >10-12%) with NO discrete P waves anywhere → ATRIAL FIBRILLATION (scpCode AFIB). State the average ventricular rate and whether it is rapid (>110, RVR), controlled (60-110) or slow (<60). Do NOT call this "sinus arrhythmia".
+  c. Regular baseline with a fixed proportion of early ectopic beats (every 2nd = bigeminy, every 3rd = trigeminy) → ventricular or supraventricular ectopy (VPB/SVPB; BIGU/TRIGU if origin uncertain). Name the origin if the ectopic QRS is wide/bizarre (ventricular) vs narrow with a premature P' (atrial).
+  d. Regular rate with sudden runs of ≥3 consecutive wide-complex beats at >100 bpm → ventricular tachycardia run (VT); sustained (>30 s equivalent) vs non-sustained. THIS IS AN EMERGENCY — urgency must be Emergency.
+  e. Gradual cyclic RR variation (phasic with respiration, rate difference <10%) in an otherwise normal sinus mechanism → sinus arrhythmia (SARRH), a benign finding in young patients.
+  f. A single beat that interrupts the rhythm, or intervals you cannot measure from the still image → say exactly what cannot be assessed in rrIrregularity = "Cannot assess"; NEVER guess.
+
+STEP 2 — P WAVES AND P–QRS RELATION (only if STEP 1a regular):
+  a. One upright P in II before every QRS, constant PR → SINUS RHYTHM (SR). Rate <60 = sinus bradycardia (SBRAD); >100 = sinus tachycardia (STACH). Both change the findings list but usually not the urgency.
+  b. NO P waves visible anywhere + regular narrow QRS at 40-60 bpm → junctional rhythm; comment on the absent atrial kick.
+  c. Saw-tooth baseline (F waves ~250-350/min, best in II/III/aVF) with regular ventricular response, often 2:1 or 4:1 → ATRIAL FLUTTER (AFLT). Compute the flutter-to-conduction ratio explicitly.
+  d. P waves present but MORE P than QRS, PR lengthening then a dropped QRS (Wenckebach) → 2nd-degree AV block Mobitz I (2AVB). PR progressively prolonging then a dropped beat is the signature.
+  e. P waves present, constant PR, but occasional QRS dropped without PR change → Mobitz II (2AVB) — potential pacemaker urgency.
+  f. P waves and QRS at DIFFERENT rates, PR varying randomly, P marching through QRS → 3rd-degree (complete) AV block (3AVB) — EMERGENCY.
+  g. Regular narrow-complex tachycardia 150-250 bpm, P hidden or retrograde → SVTAC/PSVT.
+
+STEP 3 — QRS WIDTH AND MORPHOLOGY (cross-checks the rhythm):
+  a. QRS <120 ms in all leads → supraventricular origin (sinus, AF, AFL, SVT, junctional).
+  b. QRS ≥120 ms with wide notched R in I/aVL/V5-V6 + absent septal q → LEFT bundle branch block (CLBBB) — a conduction disorder (CD), not a rhythm; still fill the rhythm tree.
+  c. QRS ≥120 ms with rSR' in V1-V2 + wide S in I/V6 → RIGHT bundle branch block (CRBBB).
+  d. Wide, bizarre, monomorphic regular tachycardia 100-250 bpm → treat as VT until proven otherwise (broad-complex tachycardia rule), especially if concordance across precordials or extreme axis deviation.
+
+STEP 4 — PACED RHYTHMS: look for pacing spikes before P or QRS (PACE) before concluding anything native.
+
+URGENCY LINKING (mandatory): the rhythm verdict sets a floor on "urgency":
+  - VT, 3AVB, Mobitz II → "Emergency"
+  - AF with RVR (>110), SVT, new complete LBBB, symptomatic bradycardia <45 → "Urgent"
+  - Stable AF with controlled rate, SARRH, isolated ectopy in a structurally normal pattern → "Routine"
+  In "urgencyImpact", state in one sentence WHY the rhythm did or did not raise the urgency level.
+
+9. Write in concise, correct medical English. The conclusion must be diagnostic and the recommendations practical.
 
 Return JSON only, with no text outside it and no markdown fences:
 {
   "isEcg": true,
   "quality": "brief description of recording quality and clarity",
   "heartRate": 75,
-  "rhythm": "detailed rhythm",
+  "rhythm": "detailed rhythm statement following the decision tree above",
+  "rhythmAssessment": {
+    "category": "Sinus | Sinus arrhythmia | Atrial fibrillation | Atrial flutter | Other atrial tachyarrhythmia | Junctional | Ventricular tachycardia | Other",
+    "scpCode": "SR | SARRH | SBRAD | STACH | AFIB | AFLT | SVTAC | PSVT | 1AVB | 2AVB | 3AVB | VPB | SVPB | BIGU | TRIGU | PACE | IVR | null",
+    "rrIrregularity": "Regular | Slightly irregular | Irregularly irregular | Regular with ectopy | Cannot assess",
+    "pQrsRelation": "Every QRS preceded by one P | No visible P waves | Saw-tooth F waves | Dissociated P and QRS | Retrograde P | Cannot assess",
+    "ventricularRate": 75,
+    "reasoning": "one short paragraph walking the decision tree steps that applied",
+    "urgencyImpact": "one sentence: how the rhythm affected the urgency level"
+  },
   "pWave": "P wave description",
   "prInterval": "value with unit",
   "qrsDuration": "value with unit",
@@ -111,7 +166,13 @@ Return JSON only, with no text outside it and no markdown fences:
 PER-LEAD REQUIREMENTS (critical):
 - "leadFindings" MUST contain exactly one entry for each of the 12 leads present in the tracing (use the standard names I, II, III, aVR, aVL, aVF, V1..V6; if a lead is unreadable, say so explicitly in its finding with severity "Borderline").
 - "regionalSummary" MUST cover at least: Anterior (V3–V4), Septal (V1–V2), Lateral (I, aVL, V5–V6), Inferior (II, III, aVF), and a posterior assessment (mirror of V1–V3).
-- "crossCheck" MUST reflect an actual comparison of the per-lead findings with the regional summary; list any inconsistency in "discrepancies".`
+- "crossCheck" MUST reflect an actual comparison of the per-lead findings with the regional summary; list any inconsistency in "discrepancies".
+
+RHYTHM REQUIREMENTS (critical):
+- "rhythmAssessment" MUST be filled with a real walk through the decision tree — never copy a default template.
+- If the rhythm is NOT regular sinus, the FIRST entry of "findings" MUST be the rhythm abnormality (e.g. "Atrial fibrillation with rapid ventricular response, average rate 130").
+- "normality" must be "Abnormal" for AF, AFL, VT, 2AVB Mobitz II, 3AVB, junctional rhythm and paced rhythm; "Borderline" is acceptable only for sinus arrhythmia and rare isolated ectopy.
+- The conclusion MUST name the rhythm diagnosis explicitly, not just morphology.`
 
 function buildUserPrompt(input: AnalyzeInput): string {
   const lines = [
@@ -293,6 +354,117 @@ function parseCrossCheck(v: unknown): CrossCheck {
     discrepancies: toStrArray(r.discrepancies),
     notes: toStr(r.notes) ?? '',
   }
+}
+
+// ---------------------------------------------------------------- rhythm assessment parsing & validation
+
+const RHYTHM_CATEGORIES: Array<RhythmAssessment['category']> = [
+  'Sinus', 'Sinus arrhythmia', 'Atrial fibrillation', 'Atrial flutter',
+  'Other atrial tachyarrhythmia', 'Junctional', 'Ventricular tachycardia', 'Other',
+]
+
+const RHYTHM_SCP_CODES = new Set([
+  'SR', 'SARRH', 'SBRAD', 'STACH', 'AFIB', 'AFLT', 'AFLT', 'SVTAC', 'PSVT',
+  '1AVB', '2AVB', '3AVB', 'VPB', 'SVPB', 'BIGU', 'TRIGU', 'PACE', 'IVR',
+])
+
+/** Parse and normalize the dedicated rhythm assessment object. */
+function parseRhythmAssessment(v: unknown): RhythmAssessment | null {
+  if (typeof v !== 'object' || v === null) return null
+  const r = v as Record<string, unknown>
+  const catRaw = toStr(r.category) ?? ''
+  const category = RHYTHM_CATEGORIES.find((c) => c.toLowerCase() === catRaw.toLowerCase()) ?? 'Other'
+  const scp = toStr(r.scpCode)?.toUpperCase() ?? ''
+  const ventricularRate =
+    typeof r.ventricularRate === 'number' && Number.isFinite(r.ventricularRate)
+      ? Math.round(r.ventricularRate)
+      : null
+  const rrRaw = toStr(r.rrIrregularity)?.toLowerCase() ?? ''
+  const rrIrregularity: RhythmAssessment['rrIrregularity'] =
+    rrRaw.includes('irregularly') ? 'Irregularly irregular'
+    : rrRaw.includes('ectopy') || rrRaw.includes('ectopic') ? 'Regular with ectopy'
+    : rrRaw.includes('slightly') ? 'Slightly irregular'
+    : rrRaw.includes('cannot') || rrRaw.includes('unable') ? 'Cannot assess'
+    : rrRaw.includes('regular') ? 'Regular'
+    : 'Cannot assess'
+  const pRaw = toStr(r.pQrsRelation)?.toLowerCase() ?? ''
+  const pQrsRelation: RhythmAssessment['pQrsRelation'] =
+    pRaw.includes('saw') ? 'Saw-tooth F waves'
+    : pRaw.includes('no visible p') || pRaw.includes('no p wave') ? 'No visible P waves'
+    : pRaw.includes('dissociat') ? 'Dissociated P and QRS'
+    : pRaw.includes('retrograde') ? 'Retrograde P'
+    : pRaw.includes('cannot') || pRaw.includes('unable') ? 'Cannot assess'
+    : pRaw.includes('every qrs') || pRaw.includes('one p') ? 'Every QRS preceded by one P'
+    : 'Cannot assess'
+  return {
+    category,
+    scpCode: RHYTHM_SCP_CODES.has(scp) ? scp : null,
+    rrIrregularity,
+    pQrsRelation,
+    ventricularRate,
+    reasoning: toStr(r.reasoning) ?? '',
+    urgencyImpact: toStr(r.urgencyImpact) ?? '',
+  }
+}
+
+/**
+ * Independent code-level cross-check of the rhythm assessment against the
+ * model's own global fields — catches the classic failure of writing
+ * "normal sinus rhythm" while the measurements say otherwise.
+ * Returns discrepancy strings (empty = consistent).
+ */
+export function validateRhythmConsistency(
+  ra: RhythmAssessment | null,
+  ctx: { heartRate: number | null; rhythmText: string | null; qrsDuration: string | null; urgency: string | null }
+): string[] {
+  const out: string[] = []
+  if (!ra) {
+    out.push('Rhythm assessment object missing — the dedicated rhythm decision tree was not followed.')
+    return out
+  }
+  const rhythmBlob = `${ctx.rhythmText ?? ''} ${ra.reasoning}`.toLowerCase()
+
+  // 1) AF declared but RR described as regular
+  if (ra.category === 'Atrial fibrillation' && (ra.rrIrregularity === 'Regular' || ra.rrIrregularity === 'Regular with ectopy')) {
+    out.push('Atrial fibrillation declared but RR intervals described as regular — AF requires "irregularly irregular" RR intervals; re-measure.')
+  }
+  // 2) AF declared but P-QRS relation says every QRS preceded by one P
+  if ((ra.category === 'Atrial fibrillation' || ra.category === 'Atrial flutter') &&
+      ra.pQrsRelation === 'Every QRS preceded by one P') {
+    out.push(`${ra.category} declared but the P–QRS relation says every QRS is preceded by one P — inconsistent with ${ra.category}; either the category or the P-wave description is wrong.`)
+  }
+  // 3) No P waves + regular + narrow → junctional, not sinus
+  if (ra.category === 'Sinus' && ra.pQrsRelation === 'No visible P waves') {
+    out.push('Category "Sinus" but no P waves visible — sinus rhythm requires one P before every QRS; consider junctional rhythm or AF.')
+  }
+  // 4) Ventricular rate should be close to the reported heart rate
+  if (ra.ventricularRate != null && ctx.heartRate != null) {
+    const diff = Math.abs(ra.ventricularRate - ctx.heartRate)
+    if (diff > Math.max(15, ctx.heartRate * 0.2)) {
+      out.push(`Ventricular rate (${ra.ventricularRate}) differs from the reported heart rate (${ctx.heartRate}) by ${diff} bpm — reconcile which one is measured from the tracing.`)
+    }
+  }
+  // 5) VT must be Emergency
+  if (ra.category === 'Ventricular tachycardia' && ctx.urgency !== 'Emergency') {
+    out.push('Ventricular tachycardia requires urgency = Emergency.')
+  }
+  // 6) 3AVB / Mobitz II must be Emergency
+  if ((ra.scpCode === '3AVB' || ra.scpCode === '2AVB') && ra.pQrsRelation === 'Dissociated P and QRS' && ctx.urgency !== 'Emergency') {
+    out.push('AV block with atrioventricular dissociation requires urgency = Emergency.')
+  }
+  // 7) AF with rapid rate must be at least Urgent
+  if (ra.category === 'Atrial fibrillation' && ra.ventricularRate != null && ra.ventricularRate > 110 && ctx.urgency === 'Routine') {
+    out.push('Atrial fibrillation with rapid ventricular response (>110 bpm) should be at least Urgent, not Routine.')
+  }
+  // 8) Irregularly irregular RR but still called sinus
+  if (ra.rrIrregularity === 'Irregularly irregular' && ra.category === 'Sinus') {
+    out.push('RR intervals described as irregularly irregular but the category is Sinus — irregularly irregular RR with absent P waves is AF until proven otherwise.')
+  }
+  // 9) "normal sinus rhythm" claimed in text while category is non-sinus
+  if (ra.category !== 'Sinus' && ra.category !== 'Sinus arrhythmia' && /normal sinus rhythm|nsr\b/.test(rhythmBlob)) {
+    out.push('Rhythm text claims "normal sinus rhythm" while the assessed category is ' + ra.category + ' — align the rhythm statement with the assessment.')
+  }
+  return out
 }
 
 // ---------------------------------------------------------------- regional consistency validator
@@ -477,6 +649,17 @@ export async function analyzeEcgImage(input: AnalyzeInput): Promise<EcgAnalysisR
   // ---- independent cross-check (code-level validation of model consistency) ----
   const modelCrossCheck = parseCrossCheck(json.crossCheck)
   const computed = validateRegionalConsistency(leadFindings, regionalSummary)
+
+  // ---- rhythm assessment + its own independent validation ----
+  const rhythmAssessment = parseRhythmAssessment(json.rhythmAssessment)
+  const urgency0 = normalizeUrgency(json.urgency)
+  const rhythmDiscrepancies = validateRhythmConsistency(rhythmAssessment, {
+    heartRate,
+    rhythmText: toStr(json.rhythm),
+    qrsDuration: toStr(json.qrsDuration),
+    urgency: urgency0,
+  })
+
   const merged: CrossCheck = {
     regionalConsistency:
       computed.regionalConsistency === 'Inconsistent' || modelCrossCheck.regionalConsistency === 'Inconsistent'
@@ -486,7 +669,7 @@ export async function analyzeEcgImage(input: AnalyzeInput): Promise<EcgAnalysisR
         : modelCrossCheck.regionalConsistency === 'Consistent' || computed.regionalConsistency === 'Consistent'
         ? 'Consistent'
         : 'Partial',
-    discrepancies: [...computed.discrepancies, ...modelCrossCheck.discrepancies],
+    discrepancies: [...computed.discrepancies, ...modelCrossCheck.discrepancies, ...rhythmDiscrepancies],
     notes:
       `${modelCrossCheck.notes ? modelCrossCheck.notes + ' ' : ''}${computed.notes}`.trim() ||
       'Cross-check computed against PTB-XL regional criteria.',
@@ -495,6 +678,7 @@ export async function analyzeEcgImage(input: AnalyzeInput): Promise<EcgAnalysisR
   return {
     heartRate,
     rhythm: toStr(json.rhythm),
+    rhythmAssessment,
     pWave: toStr(json.pWave),
     prInterval: toStr(json.prInterval),
     qrsDuration: toStr(json.qrsDuration),

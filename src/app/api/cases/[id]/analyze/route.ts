@@ -72,6 +72,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
         normality: result.normality ?? null,
         urgency: result.urgency ?? null,
         findingsJson: JSON.stringify(result.findings ?? []),
+        rhythmAssessmentJson: result.rhythmAssessment ? JSON.stringify(result.rhythmAssessment) : null,
         conclusion: result.conclusion ?? null,
         recommendationsJson: JSON.stringify(result.recommendations ?? []),
         leadFindingsJson: JSON.stringify(result.leadFindings ?? []),

@@ -13,17 +13,18 @@ datasource db {
 // ================================================================ users & sessions
 
 model User {
-  id           String    @id @default(cuid())
-  email        String    @unique
-  passwordHash String
-  doctorName   String
-  hospitalName String
-  specialty    String?
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
-  sessions     Session[]
-  cases        EcgCase[]
-  feedbacks    DoctorFeedback[]
+  id            String    @id @default(cuid())
+  email         String    @unique
+  passwordHash  String
+  emailVerified Boolean   @default(false)
+  doctorName    String
+  hospitalName  String
+  specialty     String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  sessions      Session[]
+  cases         EcgCase[]
+  feedbacks     DoctorFeedback[]
 }
 
 model Session {
@@ -35,6 +36,21 @@ model Session {
   createdAt DateTime @default(now())
 
   @@index([userId])
+}
+
+// ================================================================ one-time email OTP codes
+
+model OtpCode {
+  id         String    @id @default(cuid())
+  purpose    String // verify_email | login | reset_password
+  email      String
+  codeHash   String // sha256(code + email) — the raw code is never stored
+  expiresAt  DateTime // 10 minutes from issue
+  attempts   Int       @default(0) // wrong entries; 5 max then invalidated
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([email, purpose, createdAt(sort: Desc)])
 }
 
 // ================================================================ ECG cases
@@ -70,6 +86,7 @@ model EcgCase {
   normality      String?
   urgency        String?
   findingsJson   String?
+  rhythmAssessmentJson String? // JSON: { category, scpCode, rrIrregularity, pQrsRelation, ventricularRate, reasoning, urgencyImpact }
   conclusion     String?
   recommendationsJson String?
 

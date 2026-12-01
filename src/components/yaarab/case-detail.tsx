@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Dialog, DialogContent, DialogTrigger } from '@/components/ui/dialog'
 import { useToast } from '@/hooks/use-toast'
@@ -518,6 +518,52 @@ export function CaseDetail({ caseId }: { caseId: string }) {
               </span>
             </div>
           </div>
+
+          {/* ---------- Rhythm assessment (dedicated arrhythmia reading) ---------- */}
+            {completed && data.rhythmAssessment && (
+              <Card className="border-teal-200 bg-teal-50/40">
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-base flex items-center gap-2">
+                    <Activity className="h-4 w-4 text-teal-700" />
+                    Rhythm Assessment — Arrhythmia Analysis
+                  </CardTitle>
+                  <CardDescription>
+                    Dedicated rhythm decision-tree reading (regularity, P–QRS relation, rate & QRS width)
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm">
+                    <div>
+                      <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">Rhythm category</p>
+                      <p className="font-extrabold text-slate-900">{data.rhythmAssessment.category}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">SCP code</p>
+                      <p className="font-extrabold text-slate-900 tabular-nums">{data.rhythmAssessment.scpCode || '—'}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">RR regularity</p>
+                      <p className="font-extrabold text-slate-900">{data.rhythmAssessment.rrIrregularity}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">P–QRS relation</p>
+                      <p className="font-extrabold text-slate-900">{data.rhythmAssessment.pQrsRelation}</p>
+                    </div>
+                  </div>
+                  {data.rhythmAssessment.reasoning && (
+                    <p className="text-sm text-slate-700 leading-relaxed border-s-4 border-teal-300 ps-3">
+                      {data.rhythmAssessment.reasoning}
+                    </p>
+                  )}
+                  {data.rhythmAssessment.urgencyImpact && (
+                    <p className="text-sm text-slate-600">
+                      <span className="font-bold">Urgency impact: </span>
+                      {data.rhythmAssessment.urgencyImpact}
+                    </p>
+                  )}
+                </CardContent>
+              </Card>
+            )}
 
           {/* ---------- Findings & recommendations ---------- */}
           <div className="grid gap-5 lg:grid-cols-2">

@@ -102,6 +102,9 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
           normality: c.normality,
           urgency: c.urgency,
           findings,
+          rhythmAssessment: c.rhythmAssessmentJson
+            ? (() => { try { return JSON.parse(c.rhythmAssessmentJson) } catch { return null } })()
+            : null,
           conclusion: c.conclusion,
           recommendations,
           leadFindings,

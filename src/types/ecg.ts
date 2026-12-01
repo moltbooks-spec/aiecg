@@ -1,5 +1,15 @@
 /** Shared types between client and server (free of any server-side imports) */
 
+export interface RhythmAssessmentDTO {
+  category: string
+  scpCode: string | null
+  rrIrregularity: string
+  pQrsRelation: string
+  ventricularRate: number | null
+  reasoning: string
+  urgencyImpact: string
+}
+
 export interface LeadFindingDTO {
   lead: string
   scpCode?: string | null
@@ -44,6 +54,7 @@ export interface EcgCaseDTO {
   confidence: string | null
   normality: string | null
   urgency: string | null
+  rhythmAssessment: RhythmAssessmentDTO | null
   findings: string[] | null
   conclusion: string | null
   recommendations: string[] | null

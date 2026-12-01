@@ -313,6 +313,17 @@ export async function buildReferencePrompt(): Promise<string> {
     /* ignore */
   }
 
+  // Rhythm & conduction SCP codes (PTB-XL rhythm statements) — the rhythm
+  // decision tree in the analysis prompt asks the model to use these codes
+  const rhythmBlock = `
+RHYTHM & CONDUCTION SCP-ECG CODES (PTB-XL rhythm statements — use for "rhythmAssessment.scpCode"):
+  - SR: sinus rhythm | SARRH: sinus arrhythmia | SBRAD: sinus bradycardia | STACH: sinus tachycardia
+  - AFIB: atrial fibrillation | AFLT: atrial flutter | SVTAC: supraventricular tachycardia | PSVT: paroxysmal SVT
+  - SVPB: supraventricular premature beats | VPB: ventricular premature beats | BIGU: bigeminy | TRIGU: trigeminy
+  - 1AVB: 1st-degree AV block | 2AVB: 2nd-degree AV block (Mobitz I/II) | 3AVB: complete AV block
+  - IVR: idioventricular rhythm | PACE: artificial pacemaker
+  - CLBBB: complete left bundle branch block | CRBBB: complete right bundle branch block (conduction, pairs with rhythm call)`
+
   // Curated per-lead reading hints (subset shown for brevity in prompt)
   const curated = SCP_KNOWLEDGE.slice(0, 26)
     .map((e) => `  - ${e.code}: ${e.label} — ${e.hint}`)
@@ -334,7 +345,7 @@ ${regions}
 
 OFFICIAL SCP-ECG DIAGNOSTIC CODES (PTB-XL scp_statements.csv — use these codes/labels when describing per-lead findings):
 ${official}
-${criteriaBlock}
+${criteriaBlock}${rhythmBlock}
 READING HINTS (curated, per-lead criteria):
 ${curated}
 

@@ -106,6 +106,8 @@ export function signalFeatures(signals: Record<string, number[]>): {
   qrsAmplitude: number
   stDeviation: number
   flatness: number
+  /** coefficient of variation of RR-like peak intervals — high (e.g. >0.15) suggests AF */
+  rrIrregularity: number | null
 } | null {
   const lead = signals.II ?? signals['II'] ?? Object.values(signals)[0]
   if (!lead || lead.length < 300) return null
@@ -115,21 +117,35 @@ export function signalFeatures(signals: Record<string, number[]>): {
     const centered = lead.map((v) => v - mean)
     const std = Math.sqrt(centered.reduce((a, b) => a + b * b, 0) / n) || 1e-9
 
-    // R-peak count over simple threshold crossings -> rough HR
+    // R-peak detection over simple threshold crossings -> rough HR + RR variability
     const thresh = mean + 1.5 * std
-    let peaks = 0
+    const peakIdx: number[] = []
     let inPeak = false
-    for (const v of lead) {
-      if (!inPeak && v > thresh) { peaks++; inPeak = true }
-      else if (inPeak && v <= thresh) inPeak = false
+    for (let i = 0; i < n; i++) {
+      if (!inPeak && lead[i] > thresh) { peakIdx.push(i); inPeak = true }
+      else if (inPeak && lead[i] <= thresh) { inPeak = false }
     }
     const durationS = n / 100
-    const hrGuess = peaks > 1 && durationS > 0 ? Math.round((peaks / durationS) * 60) : null
+    const hrGuess = peakIdx.length > 1 && durationS > 0 ? Math.round((peakIdx.length / durationS) * 60) : null
+
+    // RR intervals (samples @100 Hz) and their coefficient of variation —
+    // the key numeric signature separating AF (high CV) from regular rhythms.
+    let rrIrregularity: number | null = null
+    if (peakIdx.length >= 4) {
+      const rr: number[] = []
+      for (let i = 1; i < peakIdx.length; i++) rr.push(peakIdx[i] - peakIdx[i - 1])
+      const rrMean = rr.reduce((a, b) => a + b, 0) / rr.length
+      if (rrMean > 0) {
+        const rrStd = Math.sqrt(rr.reduce((a, b) => a + (b - rrMean) ** 2, 0) / rr.length)
+        rrIrregularity = Math.round((rrStd / rrMean) * 100) / 100
+      }
+    }
 
     const max = Math.max(...lead)
     const min = Math.min(...lead)
     return {
       hrGuess,
+      rrIrregularity,
       qrsAmplitude: Math.round((max - min) * 10) / 10,
       stDeviation: Math.round(mean * 100) / 100, // baseline wander proxy
       flatness: Math.round((std / (Math.abs(max - min) || 1e-9)) * 100) / 100,
@@ -196,6 +212,10 @@ ${lines.join('\n')}`
 
   // ---- 2) reference anchors selected for THIS case ----
   if (references.length > 0) {
+    // Rhythm-labeled references (PTB-XL rhythm statements + MIT-BIH rhythm set)
+    const RHYTHM_LABELS = new Set(['AFIB', 'AFLT', 'PAF', 'VT', 'SVTA', 'IVR', '1AVB', '2AVB', '3AVB', 'CRBBB', 'CLBBB', 'SARRH', 'STACH', 'SBRAD', 'VPB', 'SVPB', 'BIGU', 'TRIGU', 'PACE'])
+    const rhythmRefs = references.filter((r) => RHYTHM_LABELS.has(r.sourceLabel))
+
     // pick references relevant to the patient: nearest age bands first,
     // balanced across superclasses so the anchors stay representative.
     const byClass = new Map<string, ReferenceRow[]>()
@@ -226,18 +246,42 @@ ${lines.join('\n')}`
 
     // optional signal-based hint when the case was digitized
     let signalHint = ''
+    let rhythmHint = ''
     if (ctx?.signals) {
       const f = signalFeatures(ctx.signals)
       if (f) {
-        signalHint = `\nCurrent case digitized-signal features (rough, for matching only): estimated HR ${f.hrGuess ?? 'unknown'} bpm, QRS amplitude ${f.qrsAmplitude} mV.`
+        const rrNote =
+          f.rrIrregularity == null ? 'RR regularity unknown'
+          : f.rrIrregularity > 0.15 ? 'RR intervals MARKEDLY IRREGULAR (CV ' + f.rrIrregularity + ') — compare carefully against AFIB references before calling this a regular rhythm'
+          : 'RR intervals regular (CV ' + f.rrIrregularity + ')'
+        signalHint = `\nCurrent case digitized-signal features (rough, for matching only): estimated HR ${f.hrGuess ?? 'unknown'} bpm, QRS amplitude ${f.qrsAmplitude} mV, ${rrNote}.`
+        // when the digitized RR signature says "irregularly irregular",
+        // promote AF/PAF references into the anchor list so the model
+        // sees verified examples of exactly this rhythm pattern
+        if (f.rrIrregularity != null && f.rrIrregularity > 0.15) {
+          const afRefs = references.filter((r) => ['AFIB', 'PAF', 'AFLT'].includes(r.sourceLabel))
+          if (afRefs.length > 0) {
+            rhythmHint = `\nRHYTHM-MATCHED REFERENCES (digitized RR irregularity ${f.rrIrregularity} resembles atrial fibrillation/flutter — verified examples of this exact rhythm pattern):
+${afRefs.map(referenceLine).join('\n')}`
+          }
+        }
       }
     }
 
     parts.push(
       `LEARNING MEMORY — VERIFIED REFERENCE ANCHORS (from the ${references.length}-record PhysioNet library installed in this system; selected for this patient).
 Compare the current tracing's morphology against these official labels before concluding; cite provenance when referencing them:
-${anchors.map(referenceLine).join('\n')}${signalHint}`
+${anchors.map(referenceLine).join('\n')}${signalHint}${rhythmHint}`
     )
+
+    // ---- 3) rhythm reference library (always shown, labeled by rhythm) ----
+    if (rhythmRefs.length > 0) {
+      parts.push(
+        `RHYTHM REFERENCE LIBRARY (${rhythmRefs.length} verified rhythm-labelled tracings installed — from PTB-XL rhythm statements and the MIT-BIH Arrhythmia Database).
+When working the RHYTHM DECISION TREE, compare the current tracing against these official rhythm examples before concluding; if the tracing matches one of them, cite its record:
+${rhythmRefs.map(referenceLine).join('\n')}`
+      )
+    }
   }
 
   return parts.join('\n\n')
