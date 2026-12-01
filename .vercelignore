@@ -12,3 +12,14 @@ __pycache__
 dev.log
 server.log
 tsconfig.tsbuildinfo
+# secrets — never upload
+.env
+.env.*
+# patient images (PHI) — never upload
+upload
+# agent tooling, not needed at runtime
+skills
+scripts
+Caddyfile
+.git
+.gitignore
