@@ -65,3 +65,6 @@ server.log
 /.zscripts/
 /assets/test-ecg.png
 __pycache__/
+
+# patient uploads (PHI) — never commit
+/upload/
